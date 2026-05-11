@@ -55,6 +55,7 @@ limitations under the License.
 #include "tflite/kernels/internal/optimized/im2col_utils.h"
 #include "tflite/kernels/internal/optimized/neon_check.h"
 #include "tflite/kernels/internal/optimized/optimized_ops_utils.h"
+#include "tflite/kernels/internal/optimized/rvv_quantization_utils.h"
 #include "tflite/kernels/internal/quantization_util.h"
 #include "tflite/kernels/internal/reference/reference_ops.h"
 #include "tflite/kernels/internal/strided_slice_logic.h"
@@ -800,6 +801,14 @@ inline void ShuffledFullyConnected(
       val = veorq_u8(val, signbit);
       vst1q_u8(shuffled_input_workspace_data + i, val);
     }
+#elif defined(USE_RVV)
+    for (int i = 0; i < accum_depth;) {
+      size_t vl = __riscv_vsetvl_e8m4(accum_depth - i);
+      vuint8m4_t val = __riscv_vle8_v_u8m4(input_data + i, vl);
+      val = __riscv_vxor_vx_u8m4(val, 0x80, vl);
+      __riscv_vse8_v_u8m4(shuffled_input_workspace_data + i, val, vl);
+      i += vl;
+    }
 #else
     for (int i = 0; i < accum_depth; i++) {
       shuffled_input_workspace_data[i] = input_data[i] ^ 0x80;
@@ -1515,6 +1524,17 @@ inline void AddElementwise(int size, const ArithmeticParams& params,
     x = vminq_f32(activation_max, x);
     vst1q_f32(output_data + i, x);
   }
+#elif defined(USE_RVV)
+  for (; i < size;) {
+    size_t vl = __riscv_vsetvl_e32m4(size - i);
+    vfloat32m4_t a1 = __riscv_vle32_v_f32m4(input1_data + i, vl);
+    vfloat32m4_t a2 = __riscv_vle32_v_f32m4(input2_data + i, vl);
+    vfloat32m4_t x = __riscv_vfadd_vv_f32m4(a1, a2, vl);
+    x = __riscv_vfmax_vf_f32m4(x, params.float_activation_min, vl);
+    x = __riscv_vfmin_vf_f32m4(x, params.float_activation_max, vl);
+    __riscv_vse32_v_f32m4(output_data + i, x, vl);
+    i += vl;
+  }
 #endif  // NEON
 
   for (; i < size; i++) {
@@ -1599,6 +1619,37 @@ inline void AddElementwise(int size, const ArithmeticParams& params,
         vmax_u8(output_activation_min_vector,
                 vmin_u8(output_activation_max_vector, vqmovun_s16(s)));
     vst1_u8(output_data + i, clamped);
+  }
+#elif defined(USE_RVV)
+  const int input1_left_shift = params.left_shift + params.input1_shift;
+  const int input2_left_shift = params.left_shift + params.input2_shift;
+  for (; i < size;) {
+    size_t vl = __riscv_vsetvl_e8m1(size - i);
+    vuint8m1_t v1_u8 = __riscv_vle8_v_u8m1(input1_data + i, vl);
+    vuint8m1_t v2_u8 = __riscv_vle8_v_u8m1(input2_data + i, vl);
+    vuint16m2_t v1_u16 = __riscv_vzext_vf2_u16m2(v1_u8, vl);
+    vuint16m2_t v2_u16 = __riscv_vzext_vf2_u16m2(v2_u8, vl);
+    vint16m2_t v1_s16 = __riscv_vreinterpret_v_u16m2_i16m2(v1_u16);
+    vint16m2_t v2_s16 = __riscv_vreinterpret_v_u16m2_i16m2(v2_u16);
+    v1_s16 = __riscv_vadd_vx_i16m2(v1_s16, params.input1_offset, vl);
+    v2_s16 = __riscv_vadd_vx_i16m2(v2_s16, params.input2_offset, vl);
+    vint32m4_t x1 = __riscv_vsext_vf2_i32m4(v1_s16, vl);
+    vint32m4_t x2 = __riscv_vsext_vf2_i32m4(v2_s16, vl);
+    x1 = rvv_utils::MultiplyByQuantizedMultiplier_m4(
+        x1, params.input1_multiplier, input1_left_shift, vl);
+    x2 = rvv_utils::MultiplyByQuantizedMultiplier_m4(
+        x2, params.input2_multiplier, input2_left_shift, vl);
+    vint32m4_t sum = __riscv_vadd_vv_i32m4(x1, x2, vl);
+    sum = rvv_utils::MultiplyByQuantizedMultiplier_m4(
+        sum, params.output_multiplier, params.output_shift, vl);
+    sum = __riscv_vadd_vx_i32m4(sum, params.output_offset, vl);
+    sum = __riscv_vmin_vx_i32m4(sum, params.quantized_activation_max, vl);
+    sum = __riscv_vmax_vx_i32m4(sum, params.quantized_activation_min, vl);
+    vint16m2_t narrowed = __riscv_vnclip_wx_i16m2(sum, 0, __RISCV_VXRM_RDN, vl);
+    vint8m1_t result_s8 = __riscv_vnclip_wx_i8m1(narrowed, 0, __RISCV_VXRM_RDN, vl);
+    vuint8m1_t result = __riscv_vreinterpret_v_i8m1_u8m1(result_s8);
+    __riscv_vse8_v_u8m1(output_data + i, result, vl);
+    i += vl;
   }
 #endif  // NEON
 
@@ -1698,6 +1749,36 @@ inline void AddScalarBroadcast(int size, const ArithmeticParams& params,
                 vmin_u8(output_activation_max_vector, vqmovun_s16(s)));
     vst1_u8(output_data + i, clamped);
   }
+#elif defined(USE_RVV)
+  {
+    const int32_t input1_val = params.input1_offset + input1_data;
+    const int32_t shifted_input1_val = input1_val * (1 << params.left_shift);
+    const int32_t scaled_input1_val =
+        MultiplyByQuantizedMultiplierSmallerThanOneExp(
+            shifted_input1_val, params.input1_multiplier, params.input1_shift);
+    const int input2_left_shift = params.left_shift + params.input2_shift;
+    for (; i < size;) {
+      size_t vl = __riscv_vsetvl_e8m1(size - i);
+      vuint8m1_t v2_u8 = __riscv_vle8_v_u8m1(input2_data + i, vl);
+      vuint16m2_t v2_u16 = __riscv_vzext_vf2_u16m2(v2_u8, vl);
+      vint16m2_t v2_s16 = __riscv_vreinterpret_v_u16m2_i16m2(v2_u16);
+      v2_s16 = __riscv_vadd_vx_i16m2(v2_s16, params.input2_offset, vl);
+      vint32m4_t x2 = __riscv_vsext_vf2_i32m4(v2_s16, vl);
+      x2 = rvv_utils::MultiplyByQuantizedMultiplier_m4(
+          x2, params.input2_multiplier, input2_left_shift, vl);
+      vint32m4_t sum = __riscv_vadd_vx_i32m4(x2, scaled_input1_val, vl);
+      sum = rvv_utils::MultiplyByQuantizedMultiplier_m4(
+          sum, params.output_multiplier, params.output_shift, vl);
+      sum = __riscv_vadd_vx_i32m4(sum, params.output_offset, vl);
+      sum = __riscv_vmin_vx_i32m4(sum, params.quantized_activation_max, vl);
+      sum = __riscv_vmax_vx_i32m4(sum, params.quantized_activation_min, vl);
+      vint16m2_t n16 = __riscv_vnclip_wx_i16m2(sum, 0, __RISCV_VXRM_RDN, vl);
+      vint8m1_t n8 = __riscv_vnclip_wx_i8m1(n16, 0, __RISCV_VXRM_RDN, vl);
+      vuint8m1_t out = __riscv_vreinterpret_v_i8m1_u8m1(n8);
+      __riscv_vse8_v_u8m1(output_data + i, out, vl);
+      i += vl;
+    }
+  }
 #endif  // NEON
 
   if (i < size) {
@@ -1751,6 +1832,16 @@ inline void AddScalarBroadcast(int size, const ArithmeticParams& params,
         vmaxq_f32(output_activation_min_vector,
                   vminq_f32(output_activation_max_vector, output));
     vst1q_f32(output_data + i, clamped);
+  }
+#elif defined(USE_RVV)
+  for (; i < size;) {
+    size_t vl = __riscv_vsetvl_e32m4(size - i);
+    vfloat32m4_t v = __riscv_vle32_v_f32m4(input2_data + i, vl);
+    v = __riscv_vfadd_vf_f32m4(v, broadcast_value, vl);
+    v = __riscv_vfmax_vf_f32m4(v, params.float_activation_min, vl);
+    v = __riscv_vfmin_vf_f32m4(v, params.float_activation_max, vl);
+    __riscv_vse32_v_f32m4(output_data + i, v, vl);
+    i += vl;
   }
 #endif  // NEON
 
@@ -1941,6 +2032,17 @@ inline void MulElementwise(int size, const ArithmeticParams& params,
 
     vst1q_f32(output_data + i, x);
   }
+#elif defined(USE_RVV)
+  for (; i < size;) {
+    size_t vl = __riscv_vsetvl_e32m4(size - i);
+    vfloat32m4_t a1 = __riscv_vle32_v_f32m4(input1_data + i, vl);
+    vfloat32m4_t a2 = __riscv_vle32_v_f32m4(input2_data + i, vl);
+    vfloat32m4_t x = __riscv_vfmul_vv_f32m4(a1, a2, vl);
+    x = __riscv_vfmax_vf_f32m4(x, output_activation_min, vl);
+    x = __riscv_vfmin_vf_f32m4(x, output_activation_max, vl);
+    __riscv_vse32_v_f32m4(output_data + i, x, vl);
+    i += vl;
+  }
 #endif  // NEON
 
   for (; i < size; i++) {
@@ -1997,6 +2099,17 @@ inline void MulElementwise(int32_t n, const ArithmeticParams& params,
     vst1q_s32(out + i + 4, min_reg2);
     vst1q_s32(out + i + 8, min_reg3);
     vst1q_s32(out + i + 12, min_reg4);
+  }
+#elif defined(USE_RVV)
+  for (; i < n;) {
+    size_t vl = __riscv_vsetvl_e32m4(n - i);
+    vint32m4_t l = __riscv_vle32_v_i32m4(lhs + i, vl);
+    vint32m4_t r = __riscv_vle32_v_i32m4(rhs + i, vl);
+    vint32m4_t p = __riscv_vmul_vv_i32m4(l, r, vl);
+    p = __riscv_vmin_vx_i32m4(p, activation_max_val, vl);
+    p = __riscv_vmax_vx_i32m4(p, activation_min_val, vl);
+    __riscv_vse32_v_i32m4(out + i, p, vl);
+    i += vl;
   }
 #endif
 
@@ -2168,6 +2281,34 @@ inline void MulElementwise(int size, const ArithmeticParams& params,
                 vmin_u8(output_activation_max_vector, vqmovun_s16(p)));
     vst1_u8(output_data + i, clamped);
   }
+#elif defined(USE_RVV)
+  const int left_shift = std::max(0, params.output_shift);
+  const int right_shift = std::max(0, -params.output_shift);
+  for (; i < size;) {
+    size_t vl = __riscv_vsetvl_e8m1(size - i);
+    vuint8m1_t v1_u8 = __riscv_vle8_v_u8m1(input1_data + i, vl);
+    vuint8m1_t v2_u8 = __riscv_vle8_v_u8m1(input2_data + i, vl);
+    vuint16m2_t v1_u16 = __riscv_vzext_vf2_u16m2(v1_u8, vl);
+    vuint16m2_t v2_u16 = __riscv_vzext_vf2_u16m2(v2_u8, vl);
+    vint16m2_t v1_s16 = __riscv_vreinterpret_v_u16m2_i16m2(v1_u16);
+    vint16m2_t v2_s16 = __riscv_vreinterpret_v_u16m2_i16m2(v2_u16);
+    v1_s16 = __riscv_vadd_vx_i16m2(v1_s16, params.input1_offset, vl);
+    v2_s16 = __riscv_vadd_vx_i16m2(v2_s16, params.input2_offset, vl);
+    vint32m4_t product = __riscv_vwmul_vv_i32m4(v1_s16, v2_s16, vl);
+    if (left_shift > 0)
+      product = __riscv_vsll_vx_i32m4(product, left_shift, vl);
+    product = rvv_utils::SaturatingRoundingDoublingHighMul_m4(
+        product, params.output_multiplier, vl);
+    product = rvv_utils::RoundingDivideByPOT_m4(product, right_shift, vl);
+    product = __riscv_vadd_vx_i32m4(product, params.output_offset, vl);
+    product = __riscv_vmin_vx_i32m4(product, params.quantized_activation_max, vl);
+    product = __riscv_vmax_vx_i32m4(product, params.quantized_activation_min, vl);
+    vint16m2_t n16 = __riscv_vnclip_wx_i16m2(product, 0, __RISCV_VXRM_RDN, vl);
+    vint8m1_t n8 = __riscv_vnclip_wx_i8m1(n16, 0, __RISCV_VXRM_RDN, vl);
+    vuint8m1_t out = __riscv_vreinterpret_v_i8m1_u8m1(n8);
+    __riscv_vse8_v_u8m1(output_data + i, out, vl);
+    i += vl;
+  }
 #endif  // NEON
 
   for (; i < size; ++i) {
@@ -2239,6 +2380,30 @@ inline void MulSimpleBroadcast(int size, const ArithmeticParams& params,
                 vmin_u8(output_activation_max_vector, vqmovun_s16(p)));
     vst1_u8(output_data + i, clamped);
   }
+#elif defined(USE_RVV)
+  const int left_shift = std::max(0, params.output_shift);
+  const int right_shift = std::max(0, -params.output_shift);
+  for (; i < size;) {
+    size_t vl = __riscv_vsetvl_e8m1(size - i);
+    vuint8m1_t v2_u8 = __riscv_vle8_v_u8m1(input2_data + i, vl);
+    vuint16m2_t v2_u16 = __riscv_vzext_vf2_u16m2(v2_u8, vl);
+    vint16m2_t v2_s16 = __riscv_vreinterpret_v_u16m2_i16m2(v2_u16);
+    v2_s16 = __riscv_vadd_vx_i16m2(v2_s16, params.input2_offset, vl);
+    vint32m4_t product = __riscv_vwmul_vx_i32m4(v2_s16, input1_val, vl);
+    if (left_shift > 0)
+      product = __riscv_vsll_vx_i32m4(product, left_shift, vl);
+    product = rvv_utils::SaturatingRoundingDoublingHighMul_m4(
+        product, params.output_multiplier, vl);
+    product = rvv_utils::RoundingDivideByPOT_m4(product, right_shift, vl);
+    product = __riscv_vadd_vx_i32m4(product, params.output_offset, vl);
+    product = __riscv_vmin_vx_i32m4(product, params.quantized_activation_max, vl);
+    product = __riscv_vmax_vx_i32m4(product, params.quantized_activation_min, vl);
+    vint16m2_t n16 = __riscv_vnclip_wx_i16m2(product, 0, __RISCV_VXRM_RDN, vl);
+    vint8m1_t n8 = __riscv_vnclip_wx_i8m1(n16, 0, __RISCV_VXRM_RDN, vl);
+    vuint8m1_t out = __riscv_vreinterpret_v_i8m1_u8m1(n8);
+    __riscv_vse8_v_u8m1(output_data + i, out, vl);
+    i += vl;
+  }
 #endif  // NEON
 
   for (; i < size; ++i) {
@@ -2278,6 +2443,16 @@ inline void MulSimpleBroadcast(int size, const ArithmeticParams& params,
         vmaxq_f32(output_activation_min_vector,
                   vminq_f32(output_activation_max_vector, output));
     vst1q_f32(output_data + i, clamped);
+  }
+#elif defined(USE_RVV)
+  for (; i < size;) {
+    size_t vl = __riscv_vsetvl_e32m4(size - i);
+    vfloat32m4_t v = __riscv_vle32_v_f32m4(input2_data + i, vl);
+    v = __riscv_vfmul_vf_f32m4(v, broadcast_value, vl);
+    v = __riscv_vfmax_vf_f32m4(v, params.float_activation_min, vl);
+    v = __riscv_vfmin_vf_f32m4(v, params.float_activation_max, vl);
+    __riscv_vse32_v_f32m4(output_data + i, v, vl);
+    i += vl;
   }
 #endif  // NEON
 
@@ -3123,6 +3298,22 @@ inline bool AveragePool(const PoolParams& params,
                       vaddw_u16(vld1q_u32(acc + channel + 4 * i), acc_reg[i]));
                 }
               }
+#elif defined(USE_RVV)
+              for (; channel < tranche_depth;) {
+                size_t vl = __riscv_vsetvl_e8m1(tranche_depth - channel);
+                vuint8m1_t input_reg =
+                    __riscv_vle8_v_u8m1(input_channel_ptr, vl);
+                input_channel_ptr += vl;
+                vuint16m2_t input_u16 =
+                    __riscv_vzext_vf2_u16m2(input_reg, vl);
+                vuint32m4_t input_u32 =
+                    __riscv_vzext_vf2_u32m4(input_u16, vl);
+                vuint32m4_t acc_reg =
+                    __riscv_vle32_v_u32m4(acc + channel, vl);
+                acc_reg = __riscv_vadd_vv_u32m4(acc_reg, input_u32, vl);
+                __riscv_vse32_v_u32m4(acc + channel, acc_reg, vl);
+                channel += vl;
+              }
 #endif
               for (; channel < tranche_depth; ++channel) {
                 acc[channel] += *input_channel_ptr++;
@@ -3301,6 +3492,17 @@ inline void MaxPool(const PoolParams& params, const RuntimeShape& input_shape,
                 acc_reg = vmax_u8(acc_reg, input_reg);
                 vst1_u8(acc + channel, acc_reg);
               }
+#elif defined(USE_RVV)
+              for (; channel < tranche_depth;) {
+                size_t vl = __riscv_vsetvl_e8m4(tranche_depth - channel);
+                vuint8m4_t acc_reg = __riscv_vle8_v_u8m4(acc + channel, vl);
+                vuint8m4_t input_reg =
+                    __riscv_vle8_v_u8m4(input_channel_ptr, vl);
+                input_channel_ptr += vl;
+                acc_reg = __riscv_vmaxu_vv_u8m4(acc_reg, input_reg, vl);
+                __riscv_vse8_v_u8m4(acc + channel, acc_reg, vl);
+                channel += vl;
+              }
 #endif
               for (; channel < tranche_depth; ++channel) {
                 acc[channel] = std::max(acc[channel], *input_channel_ptr++);
@@ -3323,6 +3525,17 @@ inline void MaxPool(const PoolParams& params, const RuntimeShape& input_shape,
             a = vmin_u8(a, vdup_n_u8(params.quantized_activation_max));
             a = vmax_u8(a, vdup_n_u8(params.quantized_activation_min));
             vst1_u8(output_ptr + channel, a);
+          }
+#elif defined(USE_RVV)
+          for (; channel < tranche_depth;) {
+            size_t vl = __riscv_vsetvl_e8m4(tranche_depth - channel);
+            vuint8m4_t a = __riscv_vle8_v_u8m4(acc + channel, vl);
+            a = __riscv_vminu_vx_u8m4(
+                a, params.quantized_activation_max, vl);
+            a = __riscv_vmaxu_vx_u8m4(
+                a, params.quantized_activation_min, vl);
+            __riscv_vse8_v_u8m4(output_ptr + channel, a, vl);
+            channel += vl;
           }
 #endif
           for (; channel < tranche_depth; ++channel) {
@@ -5173,6 +5386,20 @@ inline void Quantize(int32_t multiplier, int32_t shift, int32_t total_size,
         vcombine_u8(vqmovn_u16(result_1), vqmovn_u16(result_2));
     vst1q_u8(output + i, result);
   }
+#elif defined(USE_RVV)
+  for (; i < total_size;) {
+    size_t vl = __riscv_vsetvl_e32m4(total_size - i);
+    vint32m4_t v = __riscv_vle32_v_i32m4(scratch + i, vl);
+    v = rvv_utils::MultiplyByQuantizedMultiplier_m4(v, multiplier, shift, vl);
+    v = __riscv_vadd_vx_i32m4(v, output_zp, vl);
+    v = __riscv_vmin_vx_i32m4(v, output_max, vl);
+    v = __riscv_vmax_vx_i32m4(v, output_min, vl);
+    vint16m2_t n16 = __riscv_vnclip_wx_i16m2(v, 0, __RISCV_VXRM_RDN, vl);
+    vint8m1_t n8 = __riscv_vnclip_wx_i8m1(n16, 0, __RISCV_VXRM_RDN, vl);
+    vuint8m1_t out = __riscv_vreinterpret_v_i8m1_u8m1(n8);
+    __riscv_vse8_v_u8m1(output + i, out, vl);
+    i += vl;
+  }
 #endif
   for (; i < total_size; ++i) {
     int32_t temp = MultiplyByQuantizedMultiplier(scratch[i], multiplier, shift);
@@ -5262,6 +5489,39 @@ inline void Quantize(const int32_t* multiplier, const int32_t* shift,
       const int8x8_t res_s8 = vqmovn_s16(res_s16);
       vst1_s8(output + loc, res_s8);
     }
+  }
+
+#elif defined(USE_RVV)
+  for (; c < channel_size;) {
+    size_t vl = __riscv_vsetvl_e32m2(channel_size - c);
+    vint32m2_t out_shift_v = __riscv_vle32_v_i32m2(shift + c, vl);
+    vint32m2_t out_mul_v = __riscv_vle32_v_i32m2(multiplier + c, vl);
+    for (int n = 0; n < rows; ++n) {
+      int loc = n * channel_size + c;
+      vint32m2_t acc_v = __riscv_vle32_v_i32m2(scratch + loc, vl);
+      vint32m2_t left_shift_v =
+          __riscv_vmax_vx_i32m2(out_shift_v, 0, vl);
+      vint32m2_t right_shift_v = __riscv_vmax_vx_i32m2(
+          __riscv_vneg_v_i32m2(out_shift_v, vl), 0, vl);
+      acc_v = __riscv_vsll_vv_i32m2(
+          acc_v, __riscv_vreinterpret_v_i32m2_u32m2(left_shift_v), vl);
+      vint64m4_t product = __riscv_vwmul_vv_i64m4(acc_v, out_mul_v, vl);
+      vint64m4_t nudge = __riscv_vmv_v_x_i64m4(1LL << 30, vl);
+      product = __riscv_vadd_vv_i64m4(product, nudge, vl);
+      product = __riscv_vsra_vx_i64m4(product, 31, vl);
+      acc_v = __riscv_vnclip_wx_i32m2(product, 0, __RISCV_VXRM_RDN, vl);
+      acc_v = __riscv_vsra_vv_i32m2(
+          acc_v, __riscv_vreinterpret_v_i32m2_u32m2(right_shift_v), vl);
+      acc_v = __riscv_vadd_vx_i32m2(acc_v, output_zp, vl);
+      acc_v = __riscv_vmax_vx_i32m2(acc_v, output_min, vl);
+      acc_v = __riscv_vmin_vx_i32m2(acc_v, output_max, vl);
+      vint16m1_t narrowed16 =
+          __riscv_vnclip_wx_i16m1(acc_v, 0, __RISCV_VXRM_RDN, vl);
+      vint8mf2_t narrowed8 =
+          __riscv_vnclip_wx_i8mf2(narrowed16, 0, __RISCV_VXRM_RDN, vl);
+      __riscv_vse8_v_i8mf2(output + loc, narrowed8, vl);
+    }
+    c += vl;
   }
 
 #endif  // USE_NEON
@@ -5799,6 +6059,24 @@ inline void Requantize<int8_t, uint8_t>(const int8_t* input_data, int32_t size,
     vst1q_u8(output_data + i, narrowed_result);
   }
 
+#elif defined(USE_RVV)
+  for (; i < size;) {
+    size_t vl = __riscv_vsetvl_e8m1(size - i);
+    vint8m1_t in = __riscv_vle8_v_i8m1(input_data + i, vl);
+    vint16m2_t in16 = __riscv_vsext_vf2_i16m2(in, vl);
+    vint32m4_t in32 = __riscv_vsext_vf2_i32m4(in16, vl);
+    in32 = __riscv_vsub_vx_i32m4(in32, input_zeropoint, vl);
+    in32 = rvv_utils::MultiplyByQuantizedMultiplier_m4(
+        in32, effective_scale_multiplier, effective_scale_shift, vl);
+    in32 = __riscv_vadd_vx_i32m4(in32, output_zeropoint, vl);
+    in32 = __riscv_vmax_vx_i32m4(in32, kMinOutput, vl);
+    in32 = __riscv_vmin_vx_i32m4(in32, kMaxOutput, vl);
+    vint16m2_t n16 = __riscv_vnclip_wx_i16m2(in32, 0, __RISCV_VXRM_RDN, vl);
+    vint8m1_t n8 = __riscv_vnclip_wx_i8m1(n16, 0, __RISCV_VXRM_RDN, vl);
+    vuint8m1_t out = __riscv_vreinterpret_v_i8m1_u8m1(n8);
+    __riscv_vse8_v_u8m1(output_data + i, out, vl);
+    i += vl;
+  }
 #endif
   for (; i < size; ++i) {
     const int32_t input = input_data[i] - input_zeropoint;
@@ -5877,6 +6155,24 @@ inline void Requantize<uint8_t, int8_t>(const uint8_t* input_data, int32_t size,
     vst1q_s8(output_data + i, narrowed_result);
   }
 
+#elif defined(USE_RVV)
+  for (; i < size;) {
+    size_t vl = __riscv_vsetvl_e8m1(size - i);
+    vuint8m1_t in = __riscv_vle8_v_u8m1(input_data + i, vl);
+    vuint16m2_t in16 = __riscv_vzext_vf2_u16m2(in, vl);
+    vint16m2_t in_s16 = __riscv_vreinterpret_v_u16m2_i16m2(in16);
+    vint32m4_t in32 = __riscv_vsext_vf2_i32m4(in_s16, vl);
+    in32 = __riscv_vsub_vx_i32m4(in32, input_zeropoint, vl);
+    in32 = rvv_utils::MultiplyByQuantizedMultiplier_m4(
+        in32, effective_scale_multiplier, effective_scale_shift, vl);
+    in32 = __riscv_vadd_vx_i32m4(in32, output_zeropoint, vl);
+    in32 = __riscv_vmax_vx_i32m4(in32, kMinOutput, vl);
+    in32 = __riscv_vmin_vx_i32m4(in32, kMaxOutput, vl);
+    vint16m2_t n16 = __riscv_vnclip_wx_i16m2(in32, 0, __RISCV_VXRM_RDN, vl);
+    vint8m1_t n8 = __riscv_vnclip_wx_i8m1(n16, 0, __RISCV_VXRM_RDN, vl);
+    __riscv_vse8_v_i8m1(output_data + i, n8, vl);
+    i += vl;
+  }
 #endif
   for (; i < size; ++i) {
     const int32_t input = input_data[i] - input_zeropoint;
@@ -5956,6 +6252,23 @@ inline void Requantize<int8_t, int8_t>(const int8_t* input_data, int32_t size,
     vst1q_s8(output_data + i, narrowed_result);
   }
 
+#elif defined(USE_RVV)
+  for (; i < size;) {
+    size_t vl = __riscv_vsetvl_e8m1(size - i);
+    vint8m1_t in = __riscv_vle8_v_i8m1(input_data + i, vl);
+    vint16m2_t in16 = __riscv_vsext_vf2_i16m2(in, vl);
+    vint32m4_t in32 = __riscv_vsext_vf2_i32m4(in16, vl);
+    in32 = __riscv_vsub_vx_i32m4(in32, input_zeropoint, vl);
+    in32 = rvv_utils::MultiplyByQuantizedMultiplier_m4(
+        in32, effective_scale_multiplier, effective_scale_shift, vl);
+    in32 = __riscv_vadd_vx_i32m4(in32, output_zeropoint, vl);
+    in32 = __riscv_vmax_vx_i32m4(in32, kMinOutput, vl);
+    in32 = __riscv_vmin_vx_i32m4(in32, kMaxOutput, vl);
+    vint16m2_t n16 = __riscv_vnclip_wx_i16m2(in32, 0, __RISCV_VXRM_RDN, vl);
+    vint8m1_t n8 = __riscv_vnclip_wx_i8m1(n16, 0, __RISCV_VXRM_RDN, vl);
+    __riscv_vse8_v_i8m1(output_data + i, n8, vl);
+    i += vl;
+  }
 #endif
   for (; i < size; ++i) {
     const int32_t input = input_data[i] - input_zeropoint;
@@ -6041,6 +6354,25 @@ inline void Requantize<uint8_t, uint8_t>(
     vst1q_u8(output_data + i, narrowed_result);
   }
 
+#elif defined(USE_RVV)
+  for (; i < size;) {
+    size_t vl = __riscv_vsetvl_e8m1(size - i);
+    vuint8m1_t in = __riscv_vle8_v_u8m1(input_data + i, vl);
+    vuint16m2_t in16 = __riscv_vzext_vf2_u16m2(in, vl);
+    vint16m2_t in_s16 = __riscv_vreinterpret_v_u16m2_i16m2(in16);
+    vint32m4_t in32 = __riscv_vsext_vf2_i32m4(in_s16, vl);
+    in32 = __riscv_vsub_vx_i32m4(in32, input_zeropoint, vl);
+    in32 = rvv_utils::MultiplyByQuantizedMultiplier_m4(
+        in32, effective_scale_multiplier, effective_scale_shift, vl);
+    in32 = __riscv_vadd_vx_i32m4(in32, output_zeropoint, vl);
+    in32 = __riscv_vmax_vx_i32m4(in32, kMinOutput, vl);
+    in32 = __riscv_vmin_vx_i32m4(in32, kMaxOutput, vl);
+    vint16m2_t n16 = __riscv_vnclip_wx_i16m2(in32, 0, __RISCV_VXRM_RDN, vl);
+    vint8m1_t n8 = __riscv_vnclip_wx_i8m1(n16, 0, __RISCV_VXRM_RDN, vl);
+    vuint8m1_t out = __riscv_vreinterpret_v_i8m1_u8m1(n8);
+    __riscv_vse8_v_u8m1(output_data + i, out, vl);
+    i += vl;
+  }
 #endif
   for (; i < size; ++i) {
     const int32_t input = input_data[i] - input_zeropoint;
@@ -6105,6 +6437,18 @@ inline void HardSwish(const RuntimeShape& input_shape, const float* input_data,
         vminq_f32(six, vmaxq_f32(zero, vaddq_f32(in, three)));
     const float32x4_t product = vmulq_f32(in_scaled, in_reluish);
     vst1q_f32(output_data + i, product);
+  }
+#elif defined(USE_RVV)
+  for (; i < size;) {
+    size_t vl = __riscv_vsetvl_e32m4(size - i);
+    vfloat32m4_t in = __riscv_vle32_v_f32m4(input_data + i, vl);
+    vfloat32m4_t in_scaled = __riscv_vfmul_vf_f32m4(in, 1.0f / 6.0f, vl);
+    vfloat32m4_t shifted = __riscv_vfadd_vf_f32m4(in, 3.0f, vl);
+    shifted = __riscv_vfmax_vf_f32m4(shifted, 0.0f, vl);
+    shifted = __riscv_vfmin_vf_f32m4(shifted, 6.0f, vl);
+    vfloat32m4_t result = __riscv_vfmul_vv_f32m4(in_scaled, shifted, vl);
+    __riscv_vse32_v_f32m4(output_data + i, result, vl);
+    i += vl;
   }
 #endif
   for (; i < size; i++) {
@@ -6399,6 +6743,21 @@ inline void Dequantize(const tflite::DequantizationParams& op_params,
     vst1q_f32(output_data + i, result_low);
     vst1q_f32(output_data + i + 4, result_high);
   }
+#elif defined(USE_RVV)
+  const float scale_f = static_cast<float>(scale);
+  const float zp_scale = static_cast<float>(-zero_point * scale);
+  for (; i < flat_size;) {
+    size_t vl = __riscv_vsetvl_e8m1(flat_size - i);
+    vuint8m1_t in = __riscv_vle8_v_u8m1(input_data + i, vl);
+    vuint16m2_t in16 = __riscv_vzext_vf2_u16m2(in, vl);
+    vint16m2_t in_s16 = __riscv_vreinterpret_v_u16m2_i16m2(in16);
+    vint32m4_t in32 = __riscv_vsext_vf2_i32m4(in_s16, vl);
+    vfloat32m4_t vf = __riscv_vfcvt_f_x_v_f32m4(in32, vl);
+    vf = __riscv_vfmacc_vf_f32m4(
+        __riscv_vfmv_v_f_f32m4(zp_scale, vl), scale_f, vf, vl);
+    __riscv_vse32_v_f32m4(output_data + i, vf, vl);
+    i += vl;
+  }
 #endif  // NEON
   for (; i < flat_size; ++i) {
     const int32_t val = input_data[i];
@@ -6438,6 +6797,20 @@ inline void Dequantize(const tflite::DequantizationParams& op_params,
     vst1q_f32(output_data + i, result_low);
     vst1q_f32(output_data + i + 4, result_high);
   }
+#elif defined(USE_RVV)
+  const float scale_f = static_cast<float>(scale);
+  const float zp_scale = static_cast<float>(-zero_point * scale);
+  for (; i < flat_size;) {
+    size_t vl = __riscv_vsetvl_e8m1(flat_size - i);
+    vint8m1_t in = __riscv_vle8_v_i8m1(input_data + i, vl);
+    vint16m2_t in16 = __riscv_vsext_vf2_i16m2(in, vl);
+    vint32m4_t in32 = __riscv_vsext_vf2_i32m4(in16, vl);
+    vfloat32m4_t vf = __riscv_vfcvt_f_x_v_f32m4(in32, vl);
+    vf = __riscv_vfmacc_vf_f32m4(
+        __riscv_vfmv_v_f_f32m4(zp_scale, vl), scale_f, vf, vl);
+    __riscv_vse32_v_f32m4(output_data + i, vf, vl);
+    i += vl;
+  }
 #endif  // NEON
   for (; i < flat_size; ++i) {
     const int32_t val = input_data[i];
@@ -6474,6 +6847,19 @@ inline void Dequantize(const tflite::DequantizationParams& op_params,
 
     vst1q_f32(output_data + i, result_low);
     vst1q_f32(output_data + i + 4, result_high);
+  }
+#elif defined(USE_RVV)
+  const float scale_f = static_cast<float>(scale);
+  const float zp_scale = static_cast<float>(-zero_point * scale);
+  for (; i < flat_size;) {
+    size_t vl = __riscv_vsetvl_e16m2(flat_size - i);
+    vint16m2_t in = __riscv_vle16_v_i16m2(input_data + i, vl);
+    vint32m4_t in32 = __riscv_vsext_vf2_i32m4(in, vl);
+    vfloat32m4_t vf = __riscv_vfcvt_f_x_v_f32m4(in32, vl);
+    vf = __riscv_vfmacc_vf_f32m4(
+        __riscv_vfmv_v_f_f32m4(zp_scale, vl), scale_f, vf, vl);
+    __riscv_vse32_v_f32m4(output_data + i, vf, vl);
+    i += vl;
   }
 #endif  // NEON
   for (; i < flat_size; ++i) {
@@ -6544,6 +6930,21 @@ inline void AffineQuantize(const tflite::QuantizationParams& op_params,
     const int8x8_t combined_val_narrowed = vmovn_s16(combined_val);
     vst1_s8(output_data + i, combined_val_narrowed);
   }
+#elif defined(USE_RVV)
+  const float inv_scale = static_cast<float>(1.0 / scale);
+  for (; i < flat_size;) {
+    size_t vl = __riscv_vsetvl_e32m4(flat_size - i);
+    vfloat32m4_t v = __riscv_vle32_v_f32m4(input_data + i, vl);
+    v = __riscv_vfmul_vf_f32m4(v, inv_scale, vl);
+    vint32m4_t vi = __riscv_vfcvt_x_f_v_i32m4(v, vl);
+    vi = __riscv_vadd_vx_i32m4(vi, zero_point, vl);
+    vi = __riscv_vmax_vx_i32m4(vi, min_val, vl);
+    vi = __riscv_vmin_vx_i32m4(vi, max_val, vl);
+    vint16m2_t n16 = __riscv_vnclip_wx_i16m2(vi, 0, __RISCV_VXRM_RDN, vl);
+    vint8m1_t n8 = __riscv_vnclip_wx_i8m1(n16, 0, __RISCV_VXRM_RDN, vl);
+    __riscv_vse8_v_i8m1(output_data + i, n8, vl);
+    i += vl;
+  }
 #endif  // NEON
 
   for (; i < flat_size; ++i) {
@@ -6602,6 +7003,22 @@ inline void AffineQuantize(const tflite::QuantizationParams& op_params,
     const uint8x8_t combined_val_narrowed = vmovn_u16(combined_val);
     vst1_u8(output_data + i, combined_val_narrowed);
   }
+#elif defined(USE_RVV)
+  const float inv_scale = static_cast<float>(1.0 / scale);
+  for (; i < flat_size;) {
+    size_t vl = __riscv_vsetvl_e32m4(flat_size - i);
+    vfloat32m4_t v = __riscv_vle32_v_f32m4(input_data + i, vl);
+    v = __riscv_vfmul_vf_f32m4(v, inv_scale, vl);
+    vint32m4_t vi = __riscv_vfcvt_x_f_v_i32m4(v, vl);
+    vi = __riscv_vadd_vx_i32m4(vi, zero_point, vl);
+    vi = __riscv_vmax_vx_i32m4(vi, min_val, vl);
+    vi = __riscv_vmin_vx_i32m4(vi, max_val, vl);
+    vint16m2_t n16 = __riscv_vnclip_wx_i16m2(vi, 0, __RISCV_VXRM_RDN, vl);
+    vint8m1_t n8 = __riscv_vnclip_wx_i8m1(n16, 0, __RISCV_VXRM_RDN, vl);
+    vuint8m1_t nu8 = __riscv_vreinterpret_v_i8m1_u8m1(n8);
+    __riscv_vse8_v_u8m1(output_data + i, nu8, vl);
+    i += vl;
+  }
 #endif  // NEON
 
   for (; i < flat_size; ++i) {
@@ -6657,6 +7074,20 @@ inline void AffineQuantize(const tflite::QuantizationParams& op_params,
     const int16x4_t narrowed_val_1 = vmovn_s32(casted_val_1);
     vst1_s16(output_data + i, narrowed_val_0);
     vst1_s16(output_data + i + 4, narrowed_val_1);
+  }
+#elif defined(USE_RVV)
+  const float inv_scale = static_cast<float>(1.0 / scale);
+  for (; i < flat_size;) {
+    size_t vl = __riscv_vsetvl_e32m4(flat_size - i);
+    vfloat32m4_t v = __riscv_vle32_v_f32m4(input_data + i, vl);
+    v = __riscv_vfmul_vf_f32m4(v, inv_scale, vl);
+    vint32m4_t vi = __riscv_vfcvt_x_f_v_i32m4(v, vl);
+    vi = __riscv_vadd_vx_i32m4(vi, zero_point, vl);
+    vi = __riscv_vmax_vx_i32m4(vi, min_val, vl);
+    vi = __riscv_vmin_vx_i32m4(vi, max_val, vl);
+    vint16m2_t n16 = __riscv_vnclip_wx_i16m2(vi, 0, __RISCV_VXRM_RDN, vl);
+    __riscv_vse16_v_i16m2(output_data + i, n16, vl);
+    i += vl;
   }
 #endif  // NEON
 
@@ -7240,6 +7671,14 @@ inline void MaximumElementwise(int size, const ArithmeticParams& params,
         vmaxq_s8(input1_val_original, input2_val_original);
     vst1q_s8(output_data + i, max_data);
   }
+#elif defined(USE_RVV)
+  for (; i < size;) {
+    size_t vl = __riscv_vsetvl_e8m4(size - i);
+    vint8m4_t v1 = __riscv_vle8_v_i8m4(input1_data + i, vl);
+    vint8m4_t v2 = __riscv_vle8_v_i8m4(input2_data + i, vl);
+    __riscv_vse8_v_i8m4(output_data + i, __riscv_vmax_vv_i8m4(v1, v2, vl), vl);
+    i += vl;
+  }
 #endif  // USE_NEON
   for (; i < size; ++i) {
     const int8_t input1_val = input1_data[i];
@@ -7263,6 +7702,14 @@ inline void MaximumScalarBroadcast(int size, const ArithmeticParams& params,
         vmaxq_s8(input1_val_original, input2_val_original);
     vst1q_s8(output_data + i, max_data);
   }
+#elif defined(USE_RVV)
+  for (; i < size;) {
+    size_t vl = __riscv_vsetvl_e8m4(size - i);
+    vint8m4_t v2 = __riscv_vle8_v_i8m4(input2_data + i, vl);
+    __riscv_vse8_v_i8m4(output_data + i,
+                         __riscv_vmax_vx_i8m4(v2, input1_data, vl), vl);
+    i += vl;
+  }
 #endif  // USE_NEON
   for (; i < size; ++i) {
     const int8_t input2_val = input2_data[i];
@@ -7283,6 +7730,14 @@ inline void MinimumElementwise(int size, const ArithmeticParams& params,
     const int8x16_t min_data =
         vminq_s8(input1_val_original, input2_val_original);
     vst1q_s8(output_data + i, min_data);
+  }
+#elif defined(USE_RVV)
+  for (; i < size;) {
+    size_t vl = __riscv_vsetvl_e8m4(size - i);
+    vint8m4_t v1 = __riscv_vle8_v_i8m4(input1_data + i, vl);
+    vint8m4_t v2 = __riscv_vle8_v_i8m4(input2_data + i, vl);
+    __riscv_vse8_v_i8m4(output_data + i, __riscv_vmin_vv_i8m4(v1, v2, vl), vl);
+    i += vl;
   }
 #endif  // USE_NEON
   for (; i < size; ++i) {
@@ -7306,6 +7761,14 @@ inline void MinimumScalarBroadcast(int size, const ArithmeticParams& params,
     const int8x16_t min_data =
         vminq_s8(input1_val_original, input2_val_original);
     vst1q_s8(output_data + i, min_data);
+  }
+#elif defined(USE_RVV)
+  for (; i < size;) {
+    size_t vl = __riscv_vsetvl_e8m4(size - i);
+    vint8m4_t v2 = __riscv_vle8_v_i8m4(input2_data + i, vl);
+    __riscv_vse8_v_i8m4(output_data + i,
+                         __riscv_vmin_vx_i8m4(v2, input1_data, vl), vl);
+    i += vl;
   }
 #endif  // USE_NEON
   for (; i < size; ++i) {
@@ -7434,6 +7897,16 @@ inline void PReluScalarBroadcast(int size, const ArithmeticParams& params,
     const float32x4_t result = vbslq_f32(mask, input, temp);
     vst1q_f32(output_data + i, result);
   }
+#elif defined(USE_RVV)
+  for (; i < size;) {
+    size_t vl = __riscv_vsetvl_e32m4(size - i);
+    vfloat32m4_t in = __riscv_vle32_v_f32m4(input_data + i, vl);
+    vfloat32m4_t scaled = __riscv_vfmul_vf_f32m4(in, alpha, vl);
+    vbool8_t ge_zero = __riscv_vmfge_vf_f32m4_b8(in, 0.0f, vl);
+    vfloat32m4_t result = __riscv_vmerge_vvm_f32m4(scaled, in, ge_zero, vl);
+    __riscv_vse32_v_f32m4(output_data + i, result, vl);
+    i += vl;
+  }
 #endif  // USE_NEON
   for (; i < size; ++i) {
     const float input = input_data[i];
@@ -7487,6 +7960,17 @@ inline void PReluElementWise(int flat_size, const ArithmeticParams& params,
     const uint32x4_t mask = vcgeq_f32(input, zero_dup);
     const float32x4_t result = vbslq_f32(mask, input, temp);
     vst1q_f32(output_data + i, result);
+  }
+#elif defined(USE_RVV)
+  for (; i < flat_size;) {
+    size_t vl = __riscv_vsetvl_e32m4(flat_size - i);
+    vfloat32m4_t in = __riscv_vle32_v_f32m4(input_data + i, vl);
+    vfloat32m4_t al = __riscv_vle32_v_f32m4(alpha_data + i, vl);
+    vfloat32m4_t scaled = __riscv_vfmul_vv_f32m4(in, al, vl);
+    vbool8_t ge_zero = __riscv_vmfge_vf_f32m4_b8(in, 0.0f, vl);
+    vfloat32m4_t result = __riscv_vmerge_vvm_f32m4(scaled, in, ge_zero, vl);
+    __riscv_vse32_v_f32m4(output_data + i, result, vl);
+    i += vl;
   }
 #endif  // USE_NEON
   for (; i < flat_size; ++i) {
@@ -7588,6 +8072,23 @@ inline int ArgMinVector(const float* input_data, int size) {
     min_index = vget_lane_s32(min_index_s32x2, 0);
 #endif  // __aarch64__
   }
+#elif defined(USE_RVV)
+  {
+    vfloat32m4_t vmin = __riscv_vfmv_v_f_f32m4(min_value, __riscv_vsetvl_e32m4(size));
+    for (int j = 0; j < size;) {
+      size_t vl = __riscv_vsetvl_e32m4(size - j);
+      vfloat32m4_t v = __riscv_vle32_v_f32m4(input_data + j, vl);
+      vmin = __riscv_vfmin_vv_f32m4(vmin, v, vl);
+      j += vl;
+    }
+    vfloat32m1_t id = __riscv_vfmv_v_f_f32m1(min_value, 1);
+    vfloat32m1_t rmin = __riscv_vfredmin_vs_f32m4_f32m1(vmin, id, __riscv_vsetvl_e32m4(size));
+    min_value = __riscv_vfmv_f_s_f32m1_f32(rmin);
+    for (i = 0; i < size; ++i) {
+      if (input_data[i] == min_value) { min_index = i; break; }
+    }
+    i = size;
+  }
 #endif  // USE_NEON
   // Leftover loop.
   for (; i < size; ++i) {
@@ -7644,6 +8145,23 @@ inline int ArgMaxVector(const float* input_data, int size) {
     max_index = vget_lane_s32(max_index_s32x2, 0);
 #endif  // __aarch64__
   }
+#elif defined(USE_RVV)
+  {
+    vfloat32m4_t vmax = __riscv_vfmv_v_f_f32m4(max_value, __riscv_vsetvl_e32m4(size));
+    for (int j = 0; j < size;) {
+      size_t vl = __riscv_vsetvl_e32m4(size - j);
+      vfloat32m4_t v = __riscv_vle32_v_f32m4(input_data + j, vl);
+      vmax = __riscv_vfmax_vv_f32m4(vmax, v, vl);
+      j += vl;
+    }
+    vfloat32m1_t id = __riscv_vfmv_v_f_f32m1(max_value, 1);
+    vfloat32m1_t rmax = __riscv_vfredmax_vs_f32m4_f32m1(vmax, id, __riscv_vsetvl_e32m4(size));
+    max_value = __riscv_vfmv_f_s_f32m1_f32(rmax);
+    for (i = 0; i < size; ++i) {
+      if (input_data[i] == max_value) { max_index = i; break; }
+    }
+    i = size;
+  }
 #endif  // USE_NEON
   // Leftover loop.
   for (; i < size; ++i) {
@@ -7692,6 +8210,23 @@ inline int ArgMaxVector(const int8_t* input_data, int size) {
     }
   }
 
+#elif defined(USE_RVV)
+  {
+    vint8m4_t vmax = __riscv_vmv_v_x_i8m4(max_value, __riscv_vsetvl_e8m4(size));
+    for (int j = 0; j < size;) {
+      size_t vl = __riscv_vsetvl_e8m4(size - j);
+      vint8m4_t v = __riscv_vle8_v_i8m4(input_data + j, vl);
+      vmax = __riscv_vmax_vv_i8m4(vmax, v, vl);
+      j += vl;
+    }
+    vint8m1_t id = __riscv_vmv_v_x_i8m1(max_value, 1);
+    vint8m1_t rmax = __riscv_vredmax_vs_i8m4_i8m1(vmax, id, __riscv_vsetvl_e8m4(size));
+    max_value = __riscv_vmv_x_s_i8m1_i8(rmax);
+    for (i = 0; i < size; ++i) {
+      if (input_data[i] == max_value) { max_index = i; break; }
+    }
+    i = size;
+  }
 #endif  // USE_NEON
   // Leftover loop.
   for (; i < size; ++i) {
@@ -7741,6 +8276,23 @@ inline int ArgMaxVector(const uint8_t* input_data, int size) {
     }
   }
 
+#elif defined(USE_RVV)
+  {
+    vuint8m4_t vmax = __riscv_vmv_v_x_u8m4(max_value, __riscv_vsetvl_e8m4(size));
+    for (int j = 0; j < size;) {
+      size_t vl = __riscv_vsetvl_e8m4(size - j);
+      vuint8m4_t v = __riscv_vle8_v_u8m4(input_data + j, vl);
+      vmax = __riscv_vmaxu_vv_u8m4(vmax, v, vl);
+      j += vl;
+    }
+    vuint8m1_t id = __riscv_vmv_v_x_u8m1(max_value, 1);
+    vuint8m1_t rmax = __riscv_vredmaxu_vs_u8m4_u8m1(vmax, id, __riscv_vsetvl_e8m4(size));
+    max_value = __riscv_vmv_x_s_u8m1_u8(rmax);
+    for (i = 0; i < size; ++i) {
+      if (input_data[i] == max_value) { max_index = i; break; }
+    }
+    i = size;
+  }
 #endif  // USE_NEON
   // Leftover loop.
   for (; i < size; ++i) {
