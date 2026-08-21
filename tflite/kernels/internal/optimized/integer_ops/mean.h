@@ -21,6 +21,8 @@ limitations under the License.
 #include "tflite/kernels/cpu_backend_threadpool.h"
 #include "tflite/kernels/internal/common.h"
 #include "tflite/kernels/internal/optimized/optimized_ops.h"
+#include "tflite/kernels/internal/optimized/rvv_check.h"
+#include "tflite/kernels/internal/optimized/rvv_utils.h"
 
 namespace tflite {
 namespace optimized_integer_ops {
@@ -124,6 +126,57 @@ inline void MeanImpl(const tflite::MeanParams& op_params,
       vst1q_s8(output_data_ptr, combined_output);
     }
 #endif  // USE_NEON
+
+#ifdef USE_RVV
+    // RVV optimized path: LMUL=1 with vsetvl auto-adapts to VLEN.
+    // VLEN=128: 16 elements/iter; VLEN=256: 32 elements/iter.
+    for (; out_d < end_depth;) {
+      const size_t vl = __riscv_vsetvl_e8m1(end_depth - out_d);
+
+      // Initialize int32 accumulators to zero
+      vint32m4_t v_acc = __riscv_vmv_v_x_i32m4(0, vl);
+
+      // Accumulate over input_height × input_width
+      for (int in_h = 0; in_h < input_height; ++in_h) {
+        for (int in_w = 0; in_w < input_width; ++in_w) {
+          const int8_t* input_data_ptr =
+              input_data + Offset(input_shape, out_b, in_h, in_w, out_d);
+          vint8m1_t v_in = __riscv_vle8_v_i8m1(input_data_ptr, vl);
+          // Widen int8 → int16 → int32 and accumulate
+          vint16m2_t v_in_16 = __riscv_vsext_vf2_i16m2(v_in, vl);
+          vint32m4_t v_in_32 = __riscv_vsext_vf2_i32m4(v_in_16, vl);
+          v_acc = __riscv_vadd_vv_i32m4(v_acc, v_in_32, vl);
+        }
+      }
+
+      // Apply quantized multiplier: left_shift → qrdmulh → rounding_divide
+      v_acc = optimized_rvv::RvvMultiplyByQuantizedMultiplier_i32m4(
+          v_acc, multiplier, shift, vl);
+
+      // Add bias
+      v_acc = __riscv_vadd_vx_i32m4(v_acc, bias, vl);
+
+      // Clamp to int8 range
+      v_acc = __riscv_vmin_vx_i32m4(v_acc, kMaxValue, vl);
+      v_acc = __riscv_vmax_vx_i32m4(v_acc, kMinValue, vl);
+
+      // Narrow int32 → int16 via unsigned shift
+      vuint32m4_t v_acc_u32 = __riscv_vreinterpret_v_i32m4_u32m4(v_acc);
+      vint16m2_t v_out_16 = __riscv_vreinterpret_v_u16m2_i16m2(
+          __riscv_vnsrl_wx_u16m2(v_acc_u32, 0, vl));
+
+      // Narrow int16 → int8 via unsigned clip with truncation rounding
+      vuint16m2_t v_out_u16 = __riscv_vreinterpret_v_i16m2_u16m2(v_out_16);
+      vint8m1_t v_out_8 = __riscv_vreinterpret_v_u8m1_i8m1(
+          __riscv_vnclipu_wx_u8m1(v_out_u16, 0, __RISCV_VXRM_RDN, vl));
+
+      int8_t* output_data_ptr =
+          output_data + Offset(output_shape, out_b, 0, 0, out_d);
+      __riscv_vse8_v_i8m1(output_data_ptr, v_out_8, vl);
+
+      out_d += vl;
+    }
+#endif  // USE_RVV
 
     for (; out_d < end_depth; ++out_d) {
       int acc = 0;

@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -66,6 +67,8 @@ limitations under the License.
 #if __aarch64__ && __clang__
 #define TFLITE_SOFTMAX_USE_UINT16_LUT
 #endif
+
+#include "tflite/kernels/internal/optimized/rvv_utils.h"
 
 namespace tflite {
 namespace optimized_ops {
@@ -800,6 +803,14 @@ inline void ShuffledFullyConnected(
       val = veorq_u8(val, signbit);
       vst1q_u8(shuffled_input_workspace_data + i, val);
     }
+#elif defined(USE_RVV)
+    size_t vl;
+    for (int i = 0; i < accum_depth; i += vl) {
+      vl = __riscv_vsetvl_e8m8(accum_depth - i);
+      vuint8m8_t val = __riscv_vle8_v_u8m8(input_data + i, vl);
+      val = __riscv_vxor_vx_u8m8(val, 0x80, vl);
+      __riscv_vse8_v_u8m8(shuffled_input_workspace_data + i, val, vl);
+    }
 #else
     for (int i = 0; i < accum_depth; i++) {
       shuffled_input_workspace_data[i] = input_data[i] ^ 0x80;
@@ -825,6 +836,17 @@ inline void ShuffledFullyConnected(
       vst1q_u8(shuffled_input_workspace_ptr + 32, val2);
       vst1q_u8(shuffled_input_workspace_ptr + 48, val3);
       shuffled_input_workspace_ptr += 64;
+    }
+#elif defined(USE_RVV)
+    size_t vl;
+    for (c = 0; c < accum_depth; c += vl) {
+      vl = __riscv_vsetvl_e8m8(accum_depth - c);
+      for (int b = 0; b < 4; b++) {
+        vuint8m8_t val = __riscv_vle8_v_u8m8(input_data + b * accum_depth + c, vl);
+        val = __riscv_vxor_vx_u8m8(val, 0x80, vl);
+        __riscv_vse8_v_u8m8(shuffled_input_workspace_ptr, val, vl);
+        shuffled_input_workspace_ptr += vl;
+      }
     }
 #else
     for (c = 0; c < accum_depth; c += 16) {
@@ -913,6 +935,19 @@ inline uint32x4_t RoundToNearestUnsigned(const float32x4_t input) {
 }
 
 #endif  // USE_NEON
+
+#ifdef USE_RVV
+
+inline vint32m4_t RvvRoundToNearest(vfloat32m4_t input, size_t vl) {
+  // vfcvt_x_f_v rounds to nearest even by default (RVV default rounding mode)
+  return __riscv_vfcvt_x_f_v_i32m4(input, vl);
+}
+
+inline vuint32m4_t RvvRoundToNearestUnsigned(vfloat32m4_t input, size_t vl) {
+  return __riscv_vfcvt_xu_f_v_u32m4(input, vl);
+}
+
+#endif  // USE_RVV
 
 inline void Conv(const ConvParams& params, const RuntimeShape& input_shape,
                  const float* input_data, const RuntimeShape& filter_shape,
@@ -1515,7 +1550,20 @@ inline void AddElementwise(int size, const ArithmeticParams& params,
     x = vminq_f32(activation_max, x);
     vst1q_f32(output_data + i, x);
   }
-#endif  // NEON
+#elif defined(USE_RVV)
+  const float act_min = params.float_activation_min;
+  const float act_max = params.float_activation_max;
+  size_t vl;
+  for (; i < size; i += vl) {
+    vl = __riscv_vsetvl_e32m8(size - i);
+    vfloat32m8_t a = __riscv_vle32_v_f32m8(input1_data + i, vl);
+    vfloat32m8_t b = __riscv_vle32_v_f32m8(input2_data + i, vl);
+    vfloat32m8_t x = __riscv_vfadd_vv_f32m8(a, b, vl);
+    x = __riscv_vfmax_vf_f32m8(x, act_min, vl);
+    x = __riscv_vfmin_vf_f32m8(x, act_max, vl);
+    __riscv_vse32_v_f32m8(output_data + i, x, vl);
+  }
+#endif  // NEON/RVV
 
   for (; i < size; i++) {
     auto x = input1_data[i] + input2_data[i];
@@ -1600,7 +1648,91 @@ inline void AddElementwise(int size, const ArithmeticParams& params,
                 vmin_u8(output_activation_max_vector, vqmovun_s16(s)));
     vst1_u8(output_data + i, clamped);
   }
-#endif  // NEON
+#elif defined(USE_RVV)
+  // RVV optimized path: exact equivalent of the NEON implementation above.
+  // Uses e8m1/e16m2/e32m4 LMUL chain for load/widen/MAC.
+  // qrdmulh uses vwmul (i32->i64) to match NEON's vqrdmulhq_n_s32:
+  //   saturate_s32((a * b * 2 + 2^31) >> 32)
+  // Input shift uses vsll/vsra to match NEON's vshlq_s32 (no rounding).
+  // Output shift uses RoundingDivideByPOT matching NEON path.
+  {
+    size_t vl;
+    for (; i < size; i += vl) {
+      vl = __riscv_vsetvl_e8m1(size - i);
+      // Load uint8, widen to i16, add offset
+      vint16m2_t v1 = __riscv_vreinterpret_v_u16m2_i16m2(
+          __riscv_vzext_vf2_u16m2(__riscv_vle8_v_u8m1(input1_data + i, vl), vl));
+      vint16m2_t v2 = __riscv_vreinterpret_v_u16m2_i16m2(
+          __riscv_vzext_vf2_u16m2(__riscv_vle8_v_u8m1(input2_data + i, vl), vl));
+      v1 = __riscv_vadd_vx_i16m2(v1, static_cast<int16_t>(params.input1_offset), vl);
+      v2 = __riscv_vadd_vx_i16m2(v2, static_cast<int16_t>(params.input2_offset), vl);
+      // Widen i16 -> i32
+      vint32m4_t x1 = __riscv_vsext_vf2_i32m4(v1, vl);
+      vint32m4_t x2 = __riscv_vsext_vf2_i32m4(v2, vl);
+      // Left shift (matches NEON vshlq_s32 with positive shift)
+      x1 = __riscv_vsll_vx_i32m4(x1, params.left_shift, vl);
+      x2 = __riscv_vsll_vx_i32m4(x2, params.left_shift, vl);
+      // qrdmulh: matches NEON vqrdmulhq_n_s32 exactly.
+      // NEON formula: result = (a * b * 2 + 2^31) >> 32
+      // Note: this is different from gemmlowp's SaturatingRoundingDoublingHighMul
+      // which uses (a * b * 2 + nudge) >> 31 with conditional nudge.
+      {
+        vint64m8_t p = __riscv_vwmul_vx_i64m8(x1, params.input1_multiplier, vl);
+        p = __riscv_vsll_vx_i64m8(p, 1, vl);
+        p = __riscv_vadd_vx_i64m8(p, static_cast<int64_t>(1) << 31, vl);
+        x1 = __riscv_vnsra_wx_i32m4(p, 32, vl);
+      }
+      {
+        vint64m8_t p = __riscv_vwmul_vx_i64m8(x2, params.input2_multiplier, vl);
+        p = __riscv_vsll_vx_i64m8(p, 1, vl);
+        p = __riscv_vadd_vx_i64m8(p, static_cast<int64_t>(1) << 31, vl);
+        x2 = __riscv_vnsra_wx_i32m4(p, 32, vl);
+      }
+      // Input shift: matches NEON vshlq_s32 which handles +/- shift.
+      // Negative shift = arithmetic right shift (no rounding).
+      // Positive shift = left shift.
+      if (params.input1_shift < 0) {
+        x1 = __riscv_vsra_vx_i32m4(x1, -params.input1_shift, vl);
+      } else if (params.input1_shift > 0) {
+        x1 = __riscv_vsll_vx_i32m4(x1, params.input1_shift, vl);
+      }
+      if (params.input2_shift < 0) {
+        x2 = __riscv_vsra_vx_i32m4(x2, -params.input2_shift, vl);
+      } else if (params.input2_shift > 0) {
+        x2 = __riscv_vsll_vx_i32m4(x2, params.input2_shift, vl);
+      }
+      // Sum
+      vint32m4_t s = __riscv_vadd_vv_i32m4(x1, x2, vl);
+      // Output qrdmulh (matches NEON vqrdmulhq_n_s32)
+      {
+        vint64m8_t p = __riscv_vwmul_vx_i64m8(s, params.output_multiplier, vl);
+        p = __riscv_vsll_vx_i64m8(p, 1, vl);
+        p = __riscv_vadd_vx_i64m8(p, static_cast<int64_t>(1) << 31, vl);
+        s = __riscv_vnsra_wx_i32m4(p, 32, vl);
+      }
+      // Output RoundingDivideByPOT (matches NEON path exactly)
+      {
+        const int pot = -params.output_shift;
+        if (pot > 0) {
+          vint32m4_t rnd = __riscv_vsra_vx_i32m4(s, pot - 1, vl);
+          rnd = __riscv_vand_vx_i32m4(rnd, 1, vl);
+          s = __riscv_vsra_vx_i32m4(s, pot, vl);
+          s = __riscv_vadd_vv_i32m4(s, rnd, vl);
+        }
+      }
+      // Narrow i32 -> i16, add output_offset, clamp, store as u8.
+      // Matches NEON: vmovn + vadd + vqmovun.
+      vint16m2_t s16 = __riscv_vncvt_x_x_w_i16m2(s, vl);
+      s16 = __riscv_vadd_vx_i16m2(s16, static_cast<int16_t>(params.output_offset), vl);
+      s16 = __riscv_vmax_vx_i16m2(s16, static_cast<int16_t>(params.quantized_activation_min), vl);
+      s16 = __riscv_vmin_vx_i16m2(s16, static_cast<int16_t>(params.quantized_activation_max), vl);
+      // Saturating narrow i16 -> u8 (matches NEON vqmovun_s16)
+      vuint16m2_t su16 = __riscv_vreinterpret_v_i16m2_u16m2(s16);
+      vuint8m1_t out = __riscv_vncvt_x_x_w_u8m1(su16, vl);
+      __riscv_vse8_v_u8m1(output_data + i, out, vl);
+    }
+  }
+#endif  // NEON/RVV
 
   for (; i < size; ++i) {
     const int32_t input1_val = params.input1_offset + input1_data[i];
@@ -1698,7 +1830,52 @@ inline void AddScalarBroadcast(int size, const ArithmeticParams& params,
                 vmin_u8(output_activation_max_vector, vqmovun_s16(s)));
     vst1_u8(output_data + i, clamped);
   }
-#endif  // NEON
+#elif defined(USE_RVV)
+  using optimized_rvv::RvvMultiplyByQuantizedMultiplier_i32m4;
+  const uint8_t act_min = params.quantized_activation_min;
+  const uint8_t act_max = params.quantized_activation_max;
+  const int left_shift = params.left_shift;
+  const int16_t output_offset = params.output_offset;
+  // Pre-compute scaled input1 (scalar path).
+  const int32_t input1_val = params.input1_offset + input1_data;
+  const int32_t shifted_input1_val = input1_val * (1 << left_shift);
+  int32_t scaled_input1_val;
+  {
+    // Apply input1 quantization: qrdmulh + shift.
+    int32_t scaled = shifted_input1_val;
+    scaled = gemmlowp::SaturatingRoundingDoublingHighMul(scaled,
+                                                         params.input1_multiplier);
+    scaled_input1_val = scaled * (1 << params.input1_shift);
+  }
+  size_t vl;
+  for (; i < size; i += vl) {
+    vl = __riscv_vsetvl_e8m1(size - i);
+    vuint8m1_t in2_u8 = __riscv_vle8_v_u8m1(input2_data + i, vl);
+    vuint16m2_t in2_u16 = __riscv_vzext_vf2_u16m2(in2_u8, vl);
+    vint16m2_t in2_s16 = __riscv_vreinterpret_v_u16m2_i16m2(in2_u16);
+    in2_s16 = __riscv_vadd_vx_i16m2(in2_s16, params.input2_offset, vl);
+    // Widen to int32
+    vint32m4_t x2 = __riscv_vwadd_vx_i32m4(in2_s16, 0, vl);
+    x2 = __riscv_vsll_vx_i32m4(x2, left_shift, vl);
+    // input2 quantization
+    x2 = RvvMultiplyByQuantizedMultiplier_i32m4(
+        x2, params.input2_multiplier, params.input2_shift, vl);
+    // Add pre-computed scaled input1
+    x2 = __riscv_vadd_vx_i32m4(x2, scaled_input1_val, vl);
+    // Output quantization
+    x2 = RvvMultiplyByQuantizedMultiplier_i32m4(
+        x2, params.output_multiplier, params.output_shift, vl);
+    // Add output offset
+    vint16m2_t out16 = __riscv_vncvt_x_x_w_i16m2(x2, vl);
+    out16 = __riscv_vadd_vx_i16m2(out16, output_offset, vl);
+    // Clamp and store
+    vuint8m1_t out_u8 = __riscv_vncvt_x_x_w_u8m1(
+        __riscv_vreinterpret_v_i16m2_u16m2(out16), vl);
+    out_u8 = __riscv_vmaxu_vx_u8m1(out_u8, act_min, vl);
+    out_u8 = __riscv_vminu_vx_u8m1(out_u8, act_max, vl);
+    __riscv_vse8_v_u8m1(output_data + i, out_u8, vl);
+  }
+#endif  // NEON/RVV
 
   if (i < size) {
     // Process broadcast scalar.
@@ -1752,7 +1929,19 @@ inline void AddScalarBroadcast(int size, const ArithmeticParams& params,
                   vminq_f32(output_activation_max_vector, output));
     vst1q_f32(output_data + i, clamped);
   }
-#endif  // NEON
+#elif defined(USE_RVV)
+  const float act_min = params.float_activation_min;
+  const float act_max = params.float_activation_max;
+  size_t vl;
+  for (; i < size; i += vl) {
+    vl = __riscv_vsetvl_e32m8(size - i);
+    vfloat32m8_t val = __riscv_vle32_v_f32m8(input2_data + i, vl);
+    val = __riscv_vfadd_vf_f32m8(val, broadcast_value, vl);
+    val = __riscv_vfmax_vf_f32m8(val, act_min, vl);
+    val = __riscv_vfmin_vf_f32m8(val, act_max, vl);
+    __riscv_vse32_v_f32m8(output_data + i, val, vl);
+  }
+#endif  // NEON/RVV
 
   for (; i < size; ++i) {
     auto x = broadcast_value + input2_data[i];
@@ -1941,7 +2130,18 @@ inline void MulElementwise(int size, const ArithmeticParams& params,
 
     vst1q_f32(output_data + i, x);
   }
-#endif  // NEON
+#elif defined(USE_RVV)
+  size_t vl;
+  for (; i < size; i += vl) {
+    vl = __riscv_vsetvl_e32m8(size - i);
+    vfloat32m8_t a = __riscv_vle32_v_f32m8(input1_data + i, vl);
+    vfloat32m8_t b = __riscv_vle32_v_f32m8(input2_data + i, vl);
+    vfloat32m8_t x = __riscv_vfmul_vv_f32m8(a, b, vl);
+    x = __riscv_vfmax_vf_f32m8(x, output_activation_min, vl);
+    x = __riscv_vfmin_vf_f32m8(x, output_activation_max, vl);
+    __riscv_vse32_v_f32m8(output_data + i, x, vl);
+  }
+#endif  // NEON/RVV
 
   for (; i < size; i++) {
     auto x = input1_data[i] * input2_data[i];
@@ -1997,6 +2197,17 @@ inline void MulElementwise(int32_t n, const ArithmeticParams& params,
     vst1q_s32(out + i + 4, min_reg2);
     vst1q_s32(out + i + 8, min_reg3);
     vst1q_s32(out + i + 12, min_reg4);
+  }
+#elif defined(USE_RVV)
+  size_t vl;
+  for (; i < n; i += vl) {
+    vl = __riscv_vsetvl_e32m4(n - i);
+    vint32m4_t l = __riscv_vle32_v_i32m4(lhs + i, vl);
+    vint32m4_t r = __riscv_vle32_v_i32m4(rhs + i, vl);
+    vint32m4_t x = __riscv_vmul_vv_i32m4(l, r, vl);
+    x = __riscv_vmax_vx_i32m4(x, activation_min_val, vl);
+    x = __riscv_vmin_vx_i32m4(x, activation_max_val, vl);
+    __riscv_vse32_v_i32m4(out + i, x, vl);
   }
 #endif
 
@@ -2168,7 +2379,45 @@ inline void MulElementwise(int size, const ArithmeticParams& params,
                 vmin_u8(output_activation_max_vector, vqmovun_s16(p)));
     vst1_u8(output_data + i, clamped);
   }
-#endif  // NEON
+#elif defined(USE_RVV)
+  using optimized_rvv::RvvMultiplyByQuantizedMultiplier_i32m4;
+  const int16_t input1_offset = params.input1_offset;
+  const int16_t input2_offset = params.input2_offset;
+  const int16_t output_offset = params.output_offset;
+  const uint8_t act_min = params.quantized_activation_min;
+  const uint8_t act_max = params.quantized_activation_max;
+  const int left_shift = std::max(0, params.output_shift);
+  const int right_shift = std::max(0, -params.output_shift);
+  size_t vl;
+  for (; i < size; i += vl) {
+    vl = __riscv_vsetvl_e8m1(size - i);
+    // Load uint8 and widen to int16 with offsets
+    vuint8m1_t in1_u8 = __riscv_vle8_v_u8m1(input1_data + i, vl);
+    vuint8m1_t in2_u8 = __riscv_vle8_v_u8m1(input2_data + i, vl);
+    vuint16m2_t in1_u16 = __riscv_vzext_vf2_u16m2(in1_u8, vl);
+    vuint16m2_t in2_u16 = __riscv_vzext_vf2_u16m2(in2_u8, vl);
+    vint16m2_t in1_s16 = __riscv_vreinterpret_v_u16m2_i16m2(in1_u16);
+    vint16m2_t in2_s16 = __riscv_vreinterpret_v_u16m2_i16m2(in2_u16);
+    in1_s16 = __riscv_vadd_vx_i16m2(in1_s16, input1_offset, vl);
+    in2_s16 = __riscv_vadd_vx_i16m2(in2_s16, input2_offset, vl);
+    // Widen to int32 and multiply
+    vint32m4_t prod = __riscv_vwmul_vv_i32m4(in1_s16, in2_s16, vl);
+    // Left shift
+    prod = __riscv_vsll_vx_i32m4(prod, left_shift, vl);
+    // Quantized multiplier with rounding
+    prod = RvvMultiplyByQuantizedMultiplier_i32m4(
+        prod, params.output_multiplier, -right_shift, vl);
+    // Add output offset (narrow to int16 first)
+    vint16m2_t prod16 = __riscv_vncvt_x_x_w_i16m2(prod, vl);
+    prod16 = __riscv_vadd_vx_i16m2(prod16, output_offset, vl);
+    // Saturating narrow to uint8 with clamp
+    vuint8m1_t out_u8 = __riscv_vncvt_x_x_w_u8m1(
+        __riscv_vreinterpret_v_i16m2_u16m2(prod16), vl);
+    out_u8 = __riscv_vmaxu_vx_u8m1(out_u8, act_min, vl);
+    out_u8 = __riscv_vminu_vx_u8m1(out_u8, act_max, vl);
+    __riscv_vse8_v_u8m1(output_data + i, out_u8, vl);
+  }
+#endif  // NEON/RVV
 
   for (; i < size; ++i) {
     const int32_t input1_val = params.input1_offset + input1_data[i];
@@ -2239,7 +2488,34 @@ inline void MulSimpleBroadcast(int size, const ArithmeticParams& params,
                 vmin_u8(output_activation_max_vector, vqmovun_s16(p)));
     vst1_u8(output_data + i, clamped);
   }
-#endif  // NEON
+#elif defined(USE_RVV)
+  using optimized_rvv::RvvMultiplyByQuantizedMultiplier_i32m4;
+  const int16_t input2_offset = params.input2_offset;
+  const int16_t output_offset = params.output_offset;
+  const uint8_t act_min = params.quantized_activation_min;
+  const uint8_t act_max = params.quantized_activation_max;
+  const int left_shift = std::max(0, params.output_shift);
+  const int right_shift = std::max(0, -params.output_shift);
+  size_t vl;
+  for (; i < size; i += vl) {
+    vl = __riscv_vsetvl_e8m1(size - i);
+    vuint8m1_t in2_u8 = __riscv_vle8_v_u8m1(input2_data + i, vl);
+    vuint16m2_t in2_u16 = __riscv_vzext_vf2_u16m2(in2_u8, vl);
+    vint16m2_t in2_s16 = __riscv_vreinterpret_v_u16m2_i16m2(in2_u16);
+    in2_s16 = __riscv_vadd_vx_i16m2(in2_s16, input2_offset, vl);
+    vint32m4_t prod = __riscv_vwmul_vx_i32m4(in2_s16, input1_val, vl);
+    prod = __riscv_vsll_vx_i32m4(prod, left_shift, vl);
+    prod = RvvMultiplyByQuantizedMultiplier_i32m4(
+        prod, params.output_multiplier, -right_shift, vl);
+    vint16m2_t prod16 = __riscv_vncvt_x_x_w_i16m2(prod, vl);
+    prod16 = __riscv_vadd_vx_i16m2(prod16, output_offset, vl);
+    vuint8m1_t out_u8 = __riscv_vncvt_x_x_w_u8m1(
+        __riscv_vreinterpret_v_i16m2_u16m2(prod16), vl);
+    out_u8 = __riscv_vmaxu_vx_u8m1(out_u8, act_min, vl);
+    out_u8 = __riscv_vminu_vx_u8m1(out_u8, act_max, vl);
+    __riscv_vse8_v_u8m1(output_data + i, out_u8, vl);
+  }
+#endif  // NEON/RVV
 
   for (; i < size; ++i) {
     const int32_t input2_val = params.input2_offset + input2_data[i];
@@ -2279,7 +2555,19 @@ inline void MulSimpleBroadcast(int size, const ArithmeticParams& params,
                   vminq_f32(output_activation_max_vector, output));
     vst1q_f32(output_data + i, clamped);
   }
-#endif  // NEON
+#elif defined(USE_RVV)
+  const float act_min = params.float_activation_min;
+  const float act_max = params.float_activation_max;
+  size_t vl;
+  for (; i < size; i += vl) {
+    vl = __riscv_vsetvl_e32m8(size - i);
+    vfloat32m8_t val = __riscv_vle32_v_f32m8(input2_data + i, vl);
+    val = __riscv_vfmul_vf_f32m8(val, broadcast_value, vl);
+    val = __riscv_vfmax_vf_f32m8(val, act_min, vl);
+    val = __riscv_vfmin_vf_f32m8(val, act_max, vl);
+    __riscv_vse32_v_f32m8(output_data + i, val, vl);
+  }
+#endif  // NEON/RVV
 
   for (; i < size; ++i) {
     float x = broadcast_value * input2_data[i];
@@ -3123,6 +3411,21 @@ inline bool AveragePool(const PoolParams& params,
                       vaddw_u16(vld1q_u32(acc + channel + 4 * i), acc_reg[i]));
                 }
               }
+#elif defined(USE_RVV)
+              {
+                size_t vl;
+                for (; channel < tranche_depth; channel += vl) {
+                  vl = __riscv_vsetvl_e8m1(tranche_depth - channel);
+                  vuint8m1_t in_vec = __riscv_vle8_v_u8m1(input_channel_ptr, vl);
+                  input_channel_ptr += vl;
+                  // Widen u8 → u16
+                  vuint16m2_t in_u16 = __riscv_vzext_vf2_u16m2(in_vec, vl);
+                  // Load u32 accumulator, widen-add u16 to u32
+                  vuint32m4_t acc_vec = __riscv_vle32_v_u32m4(acc + channel, vl);
+                  acc_vec = __riscv_vwaddu_wv_u32m4(acc_vec, in_u16, vl);
+                  __riscv_vse32_v_u32m4(acc + channel, acc_vec, vl);
+                }
+              }
 #endif
               for (; channel < tranche_depth; ++channel) {
                 acc[channel] += *input_channel_ptr++;
@@ -3159,6 +3462,26 @@ inline bool AveragePool(const PoolParams& params,
             buf8 = vmin_u8(buf8, vdup_n_u8(params.quantized_activation_max));
             buf8 = vmax_u8(buf8, vdup_n_u8(params.quantized_activation_min));
             vst1_u8(output_ptr + channel, buf8);
+          }
+#elif defined(USE_RVV)
+          {
+            const uint8_t act_min = params.quantized_activation_min;
+            const uint8_t act_max = params.quantized_activation_max;
+            const uint16_t half_count = filter_count / 2;
+            size_t vl;
+            for (; channel < tranche_depth; channel += vl) {
+              vl = __riscv_vsetvl_e32m4(tranche_depth - channel);
+              vuint32m4_t acc_vec = __riscv_vle32_v_u32m4(acc + channel, vl);
+              // Add rounding term and divide: (acc + filter_count/2) / filter_count
+              acc_vec = __riscv_vadd_vx_u32m4(acc_vec, half_count, vl);
+              acc_vec = __riscv_vdivu_vx_u32m4(acc_vec, filter_count, vl);
+              // Narrow u32 → u16 → u8
+              vuint16m2_t out_u16 = __riscv_vncvt_x_x_w_u16m2(acc_vec, vl);
+              vuint8m1_t out_u8 = __riscv_vncvt_x_x_w_u8m1(out_u16, vl);
+              out_u8 = __riscv_vminu_vx_u8m1(out_u8, act_max, vl);
+              out_u8 = __riscv_vmaxu_vx_u8m1(out_u8, act_min, vl);
+              __riscv_vse8_v_u8m1(output_ptr + channel, out_u8, vl);
+            }
           }
 #endif
           for (; channel < tranche_depth; ++channel) {
@@ -3301,6 +3624,18 @@ inline void MaxPool(const PoolParams& params, const RuntimeShape& input_shape,
                 acc_reg = vmax_u8(acc_reg, input_reg);
                 vst1_u8(acc + channel, acc_reg);
               }
+#elif defined(USE_RVV)
+              {
+                size_t vl;
+                for (; channel < tranche_depth; channel += vl) {
+                  vl = __riscv_vsetvl_e8m4(tranche_depth - channel);
+                  vuint8m4_t acc_vec = __riscv_vle8_v_u8m4(acc + channel, vl);
+                  vuint8m4_t in_vec = __riscv_vle8_v_u8m4(input_channel_ptr, vl);
+                  input_channel_ptr += vl;
+                  acc_vec = __riscv_vmaxu_vv_u8m4(acc_vec, in_vec, vl);
+                  __riscv_vse8_v_u8m4(acc + channel, acc_vec, vl);
+                }
+              }
 #endif
               for (; channel < tranche_depth; ++channel) {
                 acc[channel] = std::max(acc[channel], *input_channel_ptr++);
@@ -3323,6 +3658,19 @@ inline void MaxPool(const PoolParams& params, const RuntimeShape& input_shape,
             a = vmin_u8(a, vdup_n_u8(params.quantized_activation_max));
             a = vmax_u8(a, vdup_n_u8(params.quantized_activation_min));
             vst1_u8(output_ptr + channel, a);
+          }
+#elif defined(USE_RVV)
+          {
+            const uint8_t act_min = params.quantized_activation_min;
+            const uint8_t act_max = params.quantized_activation_max;
+            size_t vl;
+            for (; channel < tranche_depth; channel += vl) {
+              vl = __riscv_vsetvl_e8m4(tranche_depth - channel);
+              vuint8m4_t a = __riscv_vle8_v_u8m4(acc + channel, vl);
+              a = __riscv_vminu_vx_u8m4(a, act_max, vl);
+              a = __riscv_vmaxu_vx_u8m4(a, act_min, vl);
+              __riscv_vse8_v_u8m4(output_ptr + channel, a, vl);
+            }
           }
 #endif
           for (; channel < tranche_depth; ++channel) {
@@ -3668,6 +4016,22 @@ inline int FindMaxValue(int size, const uint8_t* input_data, uint8_t offset) {
     max_val_dup = vmaxq_u8(input_value, max_val_dup);
   }
   max_val = std::max(max_val, static_cast<int32_t>(vmaxvq_u8(max_val_dup)));
+#elif defined(USE_RVV)
+  {
+    vuint8m1_t v_max = __riscv_vmv_v_x_u8m1(max_val, __riscv_vsetvlmax_e8m1());
+    for (; j < size;) {
+      size_t vl = __riscv_vsetvl_e8m1(size - j);
+      vuint8m1_t v_in = __riscv_vle8_v_u8m1(input_data + j, vl);
+      v_in = __riscv_vxor_vx_u8m1(v_in, offset, vl);
+      v_max = __riscv_vmaxu_vv_u8m1(v_max, v_in, vl);
+      j += vl;
+    }
+    // Reduce vector max to scalar
+    size_t vl_max = __riscv_vsetvlmax_e8m1();
+    vuint8m1_t v_zero = __riscv_vmv_v_x_u8m1(0, vl_max);
+    v_max = __riscv_vredmaxu_vs_u8m1_u8m1(v_max, v_zero, vl_max);
+    max_val = std::max(max_val, static_cast<int32_t>(__riscv_vmv_x_s_u8m1_u8(v_max)));
+  }
 #endif
 
   for (; j < size; ++j) {
@@ -3790,6 +4154,25 @@ inline void SoftmaxInt8LUT(const SoftmaxParams& params,
     sum_exp += temp;
 
 #endif
+#ifdef USE_RVV
+    // RVV path: LUT lookup is scalar, vectorize sum accumulation.
+    for (; sum_j < last_dim;) {
+      size_t vl = __riscv_vsetvl_e32m4(last_dim - sum_j);
+      int32_t exp_buffer[32];
+      for (size_t k = 0; k < vl; ++k) {
+        const uint8_t index =
+            (input_data_uint[sum_j + k] ^ offset) + table_offset;
+        const uint8_t part1 = params.uint8_table1[index];
+        const uint8_t part2 = params.uint8_table2[index];
+        exp_buffer[k] = (part1 << 8) + part2;
+      }
+      vint32m4_t v_exp = __riscv_vle32_v_i32m4(exp_buffer, vl);
+      vint32m1_t v_zero = __riscv_vmv_v_x_i32m1(0, 1);
+      vint32m1_t v_sum = __riscv_vredsum_vs_i32m4_i32m1(v_exp, v_zero, vl);
+      sum_exp += __riscv_vmv_x_s_i32m1_i32(v_sum);
+      sum_j += vl;
+    }
+#else
     for (; sum_j < last_dim; ++sum_j) {
       const uint8_t index = (input_data_uint[sum_j] ^ offset) + table_offset;
 
@@ -3797,6 +4180,7 @@ inline void SoftmaxInt8LUT(const SoftmaxParams& params,
       uint8_t part2 = params.uint8_table2[index];
       sum_exp += ((part1 << 8) + part2);
     }
+#endif
 
     const float inv_sum_exp = 1.0f / (sum_exp * params.scale);
 
@@ -3856,6 +4240,47 @@ inline void SoftmaxInt8LUT(const SoftmaxParams& params,
       StoreValue(temp_val, output_data + j);
     }
 #endif
+#ifdef USE_RVV
+    // RVV path: LUT lookup is scalar, vectorize multiply+add+clamp+store.
+    for (; j < last_dim;) {
+      size_t vl = __riscv_vsetvl_e32m4(last_dim - j);
+      // Collect exp_values scalar into a buffer (max vl=32 for VLEN=256)
+      int32_t exp_buffer[32];
+      for (size_t k = 0; k < vl; ++k) {
+        const uint8_t index =
+            (input_data_uint[j + k] ^ offset) + table_offset;
+        const uint8_t part1 = params.uint8_table1[index];
+        const uint8_t part2 = params.uint8_table2[index];
+        exp_buffer[k] = (part1 << 8) + part2;
+      }
+      // Vectorize multiply+add+clamp+store
+      vint32m4_t v_exp = __riscv_vle32_v_i32m4(exp_buffer, vl);
+      vint32m4_t v_out = optimized_rvv::RvvMultiplyByQuantizedMultiplier_i32m4(
+          v_exp, multiplier, shift, vl);
+      v_out = __riscv_vadd_vx_i32m4(v_out, params.zero_point, vl);
+      v_out = __riscv_vmin_vx_i32m4(v_out, clamp_max, vl);
+      v_out = __riscv_vmax_vx_i32m4(v_out, clamp_min, vl);
+      // Narrow int32 → int16 → int8/uint8 and store
+      vuint32m4_t v_out_u32 = __riscv_vreinterpret_v_i32m4_u32m4(v_out);
+      vuint16m2_t v_out_16 = __riscv_vnsrl_wx_u16m2(v_out_u32, 0, vl);
+      if (std::is_same<Out, int8_t>::value) {
+        vint16m2_t v_out_s16 = __riscv_vreinterpret_v_u16m2_i16m2(v_out_16);
+        v_out_s16 = __riscv_vmin_vx_i16m2(v_out_s16, 127, vl);
+        v_out_s16 = __riscv_vmax_vx_i16m2(v_out_s16, -128, vl);
+        vuint16m2_t v_out_u16 =
+            __riscv_vreinterpret_v_i16m2_u16m2(v_out_s16);
+        vint8m1_t v_out_8 = __riscv_vreinterpret_v_u8m1_i8m1(
+            __riscv_vnclipu_wx_u8m1(v_out_u16, 0, __RISCV_VXRM_RDN, vl));
+        __riscv_vse8_v_i8m1(
+            reinterpret_cast<int8_t*>(output_data + j), v_out_8, vl);
+      } else {
+        vuint8m1_t v_out_8 = __riscv_vnclipu_wx_u8m1(
+            v_out_16, 0, __RISCV_VXRM_RDN, vl);
+        __riscv_vse8_v_u8m1(output_data + j, v_out_8, vl);
+      }
+      j += vl;
+    }
+#else
     for (; j < last_dim; ++j) {
       const uint8_t index = (input_data_uint[j] ^ offset) + table_offset;
       const uint8_t part1 = params.uint8_table1[index];
@@ -3867,6 +4292,7 @@ inline void SoftmaxInt8LUT(const SoftmaxParams& params,
       output_data[j] = static_cast<Out>(std::max(
           std::min(clamp_max, output_value + params.zero_point), clamp_min));
     }
+#endif
     input_data_uint += last_dim;
     output_data += last_dim;
   }
@@ -5173,6 +5599,25 @@ inline void Quantize(int32_t multiplier, int32_t shift, int32_t total_size,
         vcombine_u8(vqmovn_u16(result_1), vqmovn_u16(result_2));
     vst1q_u8(output + i, result);
   }
+#elif defined(USE_RVV)
+  using optimized_rvv::RvvMultiplyByQuantizedMultiplier_i32m4;
+  size_t vl;
+  for (; i < total_size; i += vl) {
+    vl = __riscv_vsetvl_e32m4(total_size - i);
+    vint32m4_t vscratch = __riscv_vle32_v_i32m4(scratch + i, vl);
+    // Double-rounding: left_shift → qrdmulh(multiplier) → rounding_right_shift
+    vint32m4_t vout = RvvMultiplyByQuantizedMultiplier_i32m4(
+        vscratch, multiplier, shift, vl);
+    // Add output zero point
+    vout = __riscv_vadd_vx_i32m4(vout, output_zp, vl);
+    // Clamp
+    vout = __riscv_vmax_vx_i32m4(vout, output_min, vl);
+    vout = __riscv_vmin_vx_i32m4(vout, output_max, vl);
+    // Narrow s32 -> s16 -> u8
+    vint16m2_t vout16 = __riscv_vncvt_x_x_w_i16m2(vout, vl);
+    vuint8m1_t vout8 = __riscv_vncvt_x_x_w_u8m1(__riscv_vreinterpret_v_i16m2_u16m2(vout16), vl);
+    __riscv_vse8_v_u8m1(output + i, vout8, vl);
+  }
 #endif
   for (; i < total_size; ++i) {
     int32_t temp = MultiplyByQuantizedMultiplier(scratch[i], multiplier, shift);
@@ -5264,7 +5709,50 @@ inline void Quantize(const int32_t* multiplier, const int32_t* shift,
     }
   }
 
-#endif  // USE_NEON
+#elif defined(USE_RVV)
+  size_t vl;
+  for (; c < channel_size; c += vl) {
+    vl = __riscv_vsetvl_e32m4(channel_size - c);
+    // Load per-channel multiplier and shift
+    vint32m4_t vshift = __riscv_vle32_v_i32m4(shift + c, vl);
+    vint32m4_t vmul = __riscv_vle32_v_i32m4(multiplier + c, vl);
+    // Compute right_shift = min(shift, -1), left_shift = shift - right_shift
+    vint32m4_t vminus1 = __riscv_vmv_v_x_i32m4(-1, vl);
+    vint32m4_t vright_shift = __riscv_vmin_vv_i32m4(vshift, vminus1, vl);
+    vint32m4_t vleft_shift = __riscv_vsub_vv_i32m4(vshift, vright_shift, vl);
+    for (int n = 0; n < rows; ++n) {
+      int loc = n * channel_size + c;
+      vint32m4_t vacc = __riscv_vle32_v_i32m4(scratch + loc, vl);
+      // Left shift
+      vacc = __riscv_vsll_vv_i32m4(vacc,
+          __riscv_vreinterpret_v_i32m4_u32m4(vleft_shift), vl);
+      // Saturating Doubling High Multiply: saturate((a * b * 2) >> 32)
+      vint64m8_t prod = __riscv_vwmul_vv_i64m8(vacc, vmul, vl);
+      prod = __riscv_vsll_vx_i64m8(prod, 1, vl);
+      vacc = __riscv_vnsra_wx_i32m4(prod, 32, vl);
+      // Rounding shift (matches NEON vrshlq_s32)
+      // For negative shift: result = (x >> -shift) + ((x >> (-shift-1)) & 1)
+      // For positive shift: result = x << shift
+      vint32m4_t neg_right_shift = __riscv_vneg_v_i32m4(vright_shift, vl);
+      vint32m4_t exp_minus1 = __riscv_vsub_vx_i32m4(neg_right_shift, 1, vl);
+      vint32m4_t rounding = __riscv_vsra_vv_i32m4(vacc,
+          __riscv_vreinterpret_v_i32m4_u32m4(exp_minus1), vl);
+      rounding = __riscv_vand_vx_i32m4(rounding, 1, vl);
+      vint32m4_t shifted = __riscv_vsra_vv_i32m4(vacc,
+          __riscv_vreinterpret_v_i32m4_u32m4(neg_right_shift), vl);
+      vacc = __riscv_vadd_vv_i32m4(shifted, rounding, vl);
+      // Add output zero point
+      vacc = __riscv_vadd_vx_i32m4(vacc, output_zp, vl);
+      // Clamp
+      vacc = __riscv_vmax_vx_i32m4(vacc, output_min, vl);
+      vacc = __riscv_vmin_vx_i32m4(vacc, output_max, vl);
+      // Narrow s32 -> s16 -> s8
+      vint16m2_t vacc16 = __riscv_vncvt_x_x_w_i16m2(vacc, vl);
+      vint8m1_t vacc8 = __riscv_vncvt_x_x_w_i8m1(vacc16, vl);
+      __riscv_vse8_v_i8m1(output + loc, vacc8, vl);
+    }
+  }
+#endif  // USE_NEON/RVV
   // Handle leftover values, one by one. This is very slow.
   for (; c < channel_size; c++) {
     for (int n = 0; n < rows; ++n) {
@@ -5353,7 +5841,44 @@ inline void Quantize(const int32_t* multiplier, const int32_t* shift,
     }
   }
 
-#endif  // USE_NEON
+#elif defined(USE_RVV)
+  size_t vl;
+  for (; c < channel_size; c += vl) {
+    vl = __riscv_vsetvl_e32m4(channel_size - c);
+    vint32m4_t vshift = __riscv_vle32_v_i32m4(shift + c, vl);
+    vint32m4_t vmul = __riscv_vle32_v_i32m4(multiplier + c, vl);
+    vint32m4_t vminus1 = __riscv_vmv_v_x_i32m4(-1, vl);
+    vint32m4_t vright_shift = __riscv_vmin_vv_i32m4(vshift, vminus1, vl);
+    vint32m4_t vleft_shift = __riscv_vsub_vv_i32m4(vshift, vright_shift, vl);
+    for (int n = 0; n < rows; ++n) {
+      int loc = n * channel_size + c;
+      vint32m4_t vacc = __riscv_vle32_v_i32m4(scratch + loc, vl);
+      // Left shift
+      vacc = __riscv_vsll_vv_i32m4(vacc,
+          __riscv_vreinterpret_v_i32m4_u32m4(vleft_shift), vl);
+      // Saturating Doubling High Multiply: saturate((a * b * 2) >> 32)
+      vint64m8_t prod = __riscv_vwmul_vv_i64m8(vacc, vmul, vl);
+      prod = __riscv_vsll_vx_i64m8(prod, 1, vl);
+      vacc = __riscv_vnsra_wx_i32m4(prod, 32, vl);
+      // Rounding shift (matches NEON vrshlq_s32)
+      vint32m4_t neg_right_shift = __riscv_vneg_v_i32m4(vright_shift, vl);
+      vint32m4_t exp_minus1 = __riscv_vsub_vx_i32m4(neg_right_shift, 1, vl);
+      vint32m4_t rounding = __riscv_vsra_vv_i32m4(vacc,
+          __riscv_vreinterpret_v_i32m4_u32m4(exp_minus1), vl);
+      rounding = __riscv_vand_vx_i32m4(rounding, 1, vl);
+      vint32m4_t shifted = __riscv_vsra_vv_i32m4(vacc,
+          __riscv_vreinterpret_v_i32m4_u32m4(neg_right_shift), vl);
+      vacc = __riscv_vadd_vv_i32m4(shifted, rounding, vl);
+      // Add output zero point
+      vacc = __riscv_vadd_vx_i32m4(vacc, output_zp, vl);
+      // Clamp
+      vacc = __riscv_vmax_vx_i32m4(vacc, output_min, vl);
+      vacc = __riscv_vmin_vx_i32m4(vacc, output_max, vl);
+      vint16m2_t vacc16 = __riscv_vncvt_x_x_w_i16m2(vacc, vl);
+      __riscv_vse16_v_i16m2(reinterpret_cast<int16_t*>(output) + loc, vacc16, vl);
+    }
+  }
+#endif  // USE_NEON/RVV
   // Handle leftover values, one by one. This is very slow.
   for (; c < channel_size; c++) {
     for (int n = 0; n < rows; ++n) {
@@ -5445,7 +5970,27 @@ inline void Quantize(const int32_t* multiplier, const int32_t* shift,
     }
   }
 
-#endif  // USE_NEON
+#elif defined(USE_RVV)
+  using optimized_rvv::RvvMultiplyByQuantizedMultiplierPerChannel_i32m4;
+  size_t vl;
+  for (; c < channel_size; c += vl) {
+    vl = __riscv_vsetvl_e32m4(channel_size - c);
+    vint32m4_t vshift = __riscv_vle32_v_i32m4(shift + c, vl);
+    vint32m4_t vmul = __riscv_vle32_v_i32m4(multiplier + c, vl);
+    for (int n = 0; n < rows; ++n) {
+      int loc = n * channel_size + c;
+      vint32m4_t vacc = __riscv_vle32_v_i32m4(scratch + loc, vl);
+      // Double-rounding: left_shift → qrdmulh → rounding_right_shift
+      vacc = RvvMultiplyByQuantizedMultiplierPerChannel_i32m4(vacc, vmul, vshift, vl);
+      vacc = __riscv_vadd_vx_i32m4(vacc, output_zp, vl);
+      vacc = __riscv_vmax_vx_i32m4(vacc, output_min, vl);
+      vacc = __riscv_vmin_vx_i32m4(vacc, output_max, vl);
+      vint16m2_t vacc16 = __riscv_vncvt_x_x_w_i16m2(vacc, vl);
+      vint8m1_t vacc8 = __riscv_vncvt_x_x_w_i8m1(vacc16, vl);
+      __riscv_vse8_v_i8m1(output + loc, vacc8, vl);
+    }
+  }
+#endif  // USE_NEON/RVV
   // Handle leftover values, one by one. This is very slow.
   for (; c < channel_size; c++) {
     for (int n = 0; n < rows; ++n) {
@@ -5535,7 +6080,26 @@ inline void Quantize(const int32_t* multiplier, const int32_t* shift,
     }
   }
 
-#endif  // USE_NEON
+#elif defined(USE_RVV)
+  using optimized_rvv::RvvMultiplyByQuantizedMultiplierPerChannel_i32m4;
+  size_t vl;
+  for (; c < channel_size; c += vl) {
+    vl = __riscv_vsetvl_e32m4(channel_size - c);
+    vint32m4_t vshift = __riscv_vle32_v_i32m4(shift + c, vl);
+    vint32m4_t vmul = __riscv_vle32_v_i32m4(multiplier + c, vl);
+    for (int n = 0; n < rows; ++n) {
+      int loc = n * channel_size + c;
+      vint32m4_t vacc = __riscv_vle32_v_i32m4(scratch + loc, vl);
+      // Double-rounding: left_shift → qrdmulh → rounding_right_shift
+      vacc = RvvMultiplyByQuantizedMultiplierPerChannel_i32m4(vacc, vmul, vshift, vl);
+      vacc = __riscv_vadd_vx_i32m4(vacc, output_zp, vl);
+      vacc = __riscv_vmax_vx_i32m4(vacc, output_min, vl);
+      vacc = __riscv_vmin_vx_i32m4(vacc, output_max, vl);
+      vint16m2_t vacc16 = __riscv_vncvt_x_x_w_i16m2(vacc, vl);
+      __riscv_vse16_v_i16m2(reinterpret_cast<int16_t*>(output) + loc, vacc16, vl);
+    }
+  }
+#endif  // USE_NEON/RVV
   // Handle leftover values, one by one. This is very slow.
   for (; c < channel_size; c++) {
     for (int n = 0; n < rows; ++n) {
@@ -5799,6 +6363,25 @@ inline void Requantize<int8_t, uint8_t>(const int8_t* input_data, int32_t size,
     vst1q_u8(output_data + i, narrowed_result);
   }
 
+#elif defined(USE_RVV)
+  using optimized_rvv::RvvMultiplyByQuantizedMultiplier_i32m4;
+  size_t vl;
+  for (; i < size; i += vl) {
+    vl = __riscv_vsetvl_e8m1(size - i);
+    vint8m1_t in_s8 = __riscv_vle8_v_i8m1(input_data + i, vl);
+    vint16m2_t in_s16 = __riscv_vsext_vf2_i16m2(in_s8, vl);
+    vint32m4_t in_s32 = __riscv_vsext_vf2_i32m4(in_s16, vl);
+    in_s32 = __riscv_vsub_vx_i32m4(in_s32, input_zeropoint, vl);
+    in_s32 = RvvMultiplyByQuantizedMultiplier_i32m4(
+        in_s32, effective_scale_multiplier, effective_scale_shift, vl);
+    in_s32 = __riscv_vadd_vx_i32m4(in_s32, output_zeropoint, vl);
+    in_s32 = __riscv_vmax_vx_i32m4(in_s32, kMinOutput, vl);
+    in_s32 = __riscv_vmin_vx_i32m4(in_s32, kMaxOutput, vl);
+    vint16m2_t out_s16 = __riscv_vncvt_x_x_w_i16m2(in_s32, vl);
+    vuint8m1_t out_u8 = __riscv_vncvt_x_x_w_u8m1(
+        __riscv_vreinterpret_v_i16m2_u16m2(out_s16), vl);
+    __riscv_vse8_v_u8m1(output_data + i, out_u8, vl);
+  }
 #endif
   for (; i < size; ++i) {
     const int32_t input = input_data[i] - input_zeropoint;
@@ -5877,6 +6460,25 @@ inline void Requantize<uint8_t, int8_t>(const uint8_t* input_data, int32_t size,
     vst1q_s8(output_data + i, narrowed_result);
   }
 
+#elif defined(USE_RVV)
+  using optimized_rvv::RvvMultiplyByQuantizedMultiplier_i32m4;
+  size_t vl;
+  for (; i < size; i += vl) {
+    vl = __riscv_vsetvl_e8m1(size - i);
+    vuint8m1_t in_u8 = __riscv_vle8_v_u8m1(input_data + i, vl);
+    vuint16m2_t in_u16 = __riscv_vzext_vf2_u16m2(in_u8, vl);
+    vint16m2_t in_s16 = __riscv_vreinterpret_v_u16m2_i16m2(in_u16);
+    vint32m4_t in_s32 = __riscv_vsext_vf2_i32m4(in_s16, vl);
+    in_s32 = __riscv_vsub_vx_i32m4(in_s32, input_zeropoint, vl);
+    in_s32 = RvvMultiplyByQuantizedMultiplier_i32m4(
+        in_s32, effective_scale_multiplier, effective_scale_shift, vl);
+    in_s32 = __riscv_vadd_vx_i32m4(in_s32, output_zeropoint, vl);
+    in_s32 = __riscv_vmax_vx_i32m4(in_s32, kMinOutput, vl);
+    in_s32 = __riscv_vmin_vx_i32m4(in_s32, kMaxOutput, vl);
+    vint16m2_t out_s16 = __riscv_vncvt_x_x_w_i16m2(in_s32, vl);
+    vint8m1_t out_s8 = __riscv_vncvt_x_x_w_i8m1(out_s16, vl);
+    __riscv_vse8_v_i8m1(output_data + i, out_s8, vl);
+  }
 #endif
   for (; i < size; ++i) {
     const int32_t input = input_data[i] - input_zeropoint;
@@ -5956,6 +6558,24 @@ inline void Requantize<int8_t, int8_t>(const int8_t* input_data, int32_t size,
     vst1q_s8(output_data + i, narrowed_result);
   }
 
+#elif defined(USE_RVV)
+  using optimized_rvv::RvvMultiplyByQuantizedMultiplier_i32m4;
+  size_t vl;
+  for (; i < size; i += vl) {
+    vl = __riscv_vsetvl_e8m1(size - i);
+    vint8m1_t in_s8 = __riscv_vle8_v_i8m1(input_data + i, vl);
+    vint16m2_t in_s16 = __riscv_vsext_vf2_i16m2(in_s8, vl);
+    vint32m4_t in_s32 = __riscv_vsext_vf2_i32m4(in_s16, vl);
+    in_s32 = __riscv_vsub_vx_i32m4(in_s32, input_zeropoint, vl);
+    in_s32 = RvvMultiplyByQuantizedMultiplier_i32m4(
+        in_s32, effective_scale_multiplier, effective_scale_shift, vl);
+    in_s32 = __riscv_vadd_vx_i32m4(in_s32, output_zeropoint, vl);
+    in_s32 = __riscv_vmax_vx_i32m4(in_s32, kMinOutput, vl);
+    in_s32 = __riscv_vmin_vx_i32m4(in_s32, kMaxOutput, vl);
+    vint16m2_t out_s16 = __riscv_vncvt_x_x_w_i16m2(in_s32, vl);
+    vint8m1_t out_s8 = __riscv_vncvt_x_x_w_i8m1(out_s16, vl);
+    __riscv_vse8_v_i8m1(output_data + i, out_s8, vl);
+  }
 #endif
   for (; i < size; ++i) {
     const int32_t input = input_data[i] - input_zeropoint;
@@ -6041,6 +6661,26 @@ inline void Requantize<uint8_t, uint8_t>(
     vst1q_u8(output_data + i, narrowed_result);
   }
 
+#elif defined(USE_RVV)
+  using optimized_rvv::RvvMultiplyByQuantizedMultiplier_i32m4;
+  size_t vl;
+  for (; i < size; i += vl) {
+    vl = __riscv_vsetvl_e8m1(size - i);
+    vuint8m1_t in_u8 = __riscv_vle8_v_u8m1(input_data + i, vl);
+    vuint16m2_t in_u16 = __riscv_vzext_vf2_u16m2(in_u8, vl);
+    vint16m2_t in_s16 = __riscv_vreinterpret_v_u16m2_i16m2(in_u16);
+    vint32m4_t in_s32 = __riscv_vsext_vf2_i32m4(in_s16, vl);
+    in_s32 = __riscv_vsub_vx_i32m4(in_s32, input_zeropoint, vl);
+    in_s32 = RvvMultiplyByQuantizedMultiplier_i32m4(
+        in_s32, effective_scale_multiplier, effective_scale_shift, vl);
+    in_s32 = __riscv_vadd_vx_i32m4(in_s32, output_zeropoint, vl);
+    in_s32 = __riscv_vmax_vx_i32m4(in_s32, kMinOutput, vl);
+    in_s32 = __riscv_vmin_vx_i32m4(in_s32, kMaxOutput, vl);
+    vint16m2_t out_s16 = __riscv_vncvt_x_x_w_i16m2(in_s32, vl);
+    vuint8m1_t out_u8 = __riscv_vncvt_x_x_w_u8m1(
+        __riscv_vreinterpret_v_i16m2_u16m2(out_s16), vl);
+    __riscv_vse8_v_u8m1(output_data + i, out_u8, vl);
+  }
 #endif
   for (; i < size; ++i) {
     const int32_t input = input_data[i] - input_zeropoint;
@@ -6399,7 +7039,22 @@ inline void Dequantize(const tflite::DequantizationParams& op_params,
     vst1q_f32(output_data + i, result_low);
     vst1q_f32(output_data + i + 4, result_high);
   }
-#endif  // NEON
+#elif defined(USE_RVV)
+  const float scale_f = static_cast<float>(scale);
+  const float zero_offset = static_cast<float>(-zero_point * scale);
+  size_t vl;
+  for (; i < flat_size; i += vl) {
+    vl = __riscv_vsetvl_e8m1(flat_size - i);
+    vuint8m1_t in_u8 = __riscv_vle8_v_u8m1(input_data + i, vl);
+    vuint16m2_t in_u16 = __riscv_vzext_vf2_u16m2(in_u8, vl);
+    vint16m2_t in_s16 = __riscv_vreinterpret_v_u16m2_i16m2(in_u16);
+    vint32m4_t in_s32 = __riscv_vsext_vf2_i32m4(in_s16, vl);
+    vfloat32m4_t result = __riscv_vfcvt_f_x_v_f32m4(in_s32, vl);
+    result = __riscv_vfmul_vf_f32m4(result, scale_f, vl);
+    result = __riscv_vfadd_vf_f32m4(result, zero_offset, vl);
+    __riscv_vse32_v_f32m4(output_data + i, result, vl);
+  }
+#endif  // NEON/RVV
   for (; i < flat_size; ++i) {
     const int32_t val = input_data[i];
     const float result = static_cast<float>(scale * (val - zero_point));
@@ -6438,7 +7093,21 @@ inline void Dequantize(const tflite::DequantizationParams& op_params,
     vst1q_f32(output_data + i, result_low);
     vst1q_f32(output_data + i + 4, result_high);
   }
-#endif  // NEON
+#elif defined(USE_RVV)
+  const float scale_f = static_cast<float>(scale);
+  const float zero_offset = static_cast<float>(-zero_point * scale);
+  size_t vl;
+  for (; i < flat_size; i += vl) {
+    vl = __riscv_vsetvl_e8m1(flat_size - i);
+    vint8m1_t in_s8 = __riscv_vle8_v_i8m1(input_data + i, vl);
+    vint16m2_t in_s16 = __riscv_vsext_vf2_i16m2(in_s8, vl);
+    vint32m4_t in_s32 = __riscv_vsext_vf2_i32m4(in_s16, vl);
+    vfloat32m4_t result = __riscv_vfcvt_f_x_v_f32m4(in_s32, vl);
+    result = __riscv_vfmul_vf_f32m4(result, scale_f, vl);
+    result = __riscv_vfadd_vf_f32m4(result, zero_offset, vl);
+    __riscv_vse32_v_f32m4(output_data + i, result, vl);
+  }
+#endif  // NEON/RVV
   for (; i < flat_size; ++i) {
     const int32_t val = input_data[i];
     const float result = static_cast<float>(scale * (val - zero_point));
@@ -6475,7 +7144,20 @@ inline void Dequantize(const tflite::DequantizationParams& op_params,
     vst1q_f32(output_data + i, result_low);
     vst1q_f32(output_data + i + 4, result_high);
   }
-#endif  // NEON
+#elif defined(USE_RVV)
+  const float scale_f = static_cast<float>(scale);
+  const float zero_offset = static_cast<float>(-zero_point * scale);
+  size_t vl;
+  for (; i < flat_size; i += vl) {
+    vl = __riscv_vsetvl_e16m2(flat_size - i);
+    vint16m2_t in_s16 = __riscv_vle16_v_i16m2(input_data + i, vl);
+    vint32m4_t in_s32 = __riscv_vsext_vf2_i32m4(in_s16, vl);
+    vfloat32m4_t result = __riscv_vfcvt_f_x_v_f32m4(in_s32, vl);
+    result = __riscv_vfmul_vf_f32m4(result, scale_f, vl);
+    result = __riscv_vfadd_vf_f32m4(result, zero_offset, vl);
+    __riscv_vse32_v_f32m4(output_data + i, result, vl);
+  }
+#endif  // NEON/RVV
   for (; i < flat_size; ++i) {
     const int32_t val = input_data[i];
     const float result = static_cast<float>(scale * (val - zero_point));
@@ -6544,7 +7226,23 @@ inline void AffineQuantize(const tflite::QuantizationParams& op_params,
     const int8x8_t combined_val_narrowed = vmovn_s16(combined_val);
     vst1_s8(output_data + i, combined_val_narrowed);
   }
-#endif  // NEON
+#elif defined(USE_RVV)
+  const float reverse_scale = 1.0f / static_cast<float>(scale);
+  size_t vl;
+  for (; i < flat_size; i += vl) {
+    vl = __riscv_vsetvl_e32m4(flat_size - i);
+    vfloat32m4_t in_f32 = __riscv_vle32_v_f32m4(input_data + i, vl);
+    in_f32 = __riscv_vfmul_vf_f32m4(in_f32, reverse_scale, vl);
+    // Round to nearest integer
+    vint32m4_t out_s32 = __riscv_vfcvt_x_f_v_i32m4(in_f32, vl);
+    out_s32 = __riscv_vadd_vx_i32m4(out_s32, zero_point, vl);
+    out_s32 = __riscv_vmax_vx_i32m4(out_s32, min_val, vl);
+    out_s32 = __riscv_vmin_vx_i32m4(out_s32, max_val, vl);
+    vint16m2_t out_s16 = __riscv_vncvt_x_x_w_i16m2(out_s32, vl);
+    vint8m1_t out_s8 = __riscv_vncvt_x_x_w_i8m1(out_s16, vl);
+    __riscv_vse8_v_i8m1(output_data + i, out_s8, vl);
+  }
+#endif  // NEON/RVV
 
   for (; i < flat_size; ++i) {
     const float val = input_data[i];
@@ -6602,7 +7300,23 @@ inline void AffineQuantize(const tflite::QuantizationParams& op_params,
     const uint8x8_t combined_val_narrowed = vmovn_u16(combined_val);
     vst1_u8(output_data + i, combined_val_narrowed);
   }
-#endif  // NEON
+#elif defined(USE_RVV)
+  const float reverse_scale = 1.0f / static_cast<float>(scale);
+  size_t vl;
+  for (; i < flat_size; i += vl) {
+    vl = __riscv_vsetvl_e32m4(flat_size - i);
+    vfloat32m4_t in_f32 = __riscv_vle32_v_f32m4(input_data + i, vl);
+    in_f32 = __riscv_vfmul_vf_f32m4(in_f32, reverse_scale, vl);
+    vint32m4_t out_s32 = __riscv_vfcvt_x_f_v_i32m4(in_f32, vl);
+    out_s32 = __riscv_vadd_vx_i32m4(out_s32, zero_point, vl);
+    out_s32 = __riscv_vmax_vx_i32m4(out_s32, min_val, vl);
+    out_s32 = __riscv_vmin_vx_i32m4(out_s32, max_val, vl);
+    vint16m2_t out_s16 = __riscv_vncvt_x_x_w_i16m2(out_s32, vl);
+    vuint8m1_t out_u8 = __riscv_vncvt_x_x_w_u8m1(
+        __riscv_vreinterpret_v_i16m2_u16m2(out_s16), vl);
+    __riscv_vse8_v_u8m1(output_data + i, out_u8, vl);
+  }
+#endif  // NEON/RVV
 
   for (; i < flat_size; ++i) {
     const float val = input_data[i];
@@ -6658,7 +7372,21 @@ inline void AffineQuantize(const tflite::QuantizationParams& op_params,
     vst1_s16(output_data + i, narrowed_val_0);
     vst1_s16(output_data + i + 4, narrowed_val_1);
   }
-#endif  // NEON
+#elif defined(USE_RVV)
+  const float reverse_scale = 1.0f / static_cast<float>(scale);
+  size_t vl;
+  for (; i < flat_size; i += vl) {
+    vl = __riscv_vsetvl_e32m4(flat_size - i);
+    vfloat32m4_t in_f32 = __riscv_vle32_v_f32m4(input_data + i, vl);
+    in_f32 = __riscv_vfmul_vf_f32m4(in_f32, reverse_scale, vl);
+    vint32m4_t out_s32 = __riscv_vfcvt_x_f_v_i32m4(in_f32, vl);
+    out_s32 = __riscv_vadd_vx_i32m4(out_s32, zero_point, vl);
+    out_s32 = __riscv_vmax_vx_i32m4(out_s32, min_val, vl);
+    out_s32 = __riscv_vmin_vx_i32m4(out_s32, max_val, vl);
+    vint16m2_t out_s16 = __riscv_vncvt_x_x_w_i16m2(out_s32, vl);
+    __riscv_vse16_v_i16m2(output_data + i, out_s16, vl);
+  }
+#endif  // NEON/RVV
 
   for (; i < flat_size; ++i) {
     const float val = input_data[i];
