@@ -1401,10 +1401,23 @@ inline void SpaceToDepth(const tflite::SpaceToDepthParams& op_params,
 inline void Relu(const RuntimeShape& input_shape, const float* input_data,
                  const RuntimeShape& output_shape, float* output_data) {
   ruy::profiler::ScopeLabel label("Relu (not fused)");
-
+#if defined(__riscv_vector)
+  // RVSPOC S2601: explicit RVV path. Eigen has no RVV backend; without
+  // this it falls through to Eigen's scalar loop on RV64GCV.
+  const int size = input_shape.FlatSize();
+  int i = 0;
+  while (i < size) {
+    size_t vl = __riscv_vsetvl_e32m4(static_cast<size_t>(size - i));
+    vfloat32m4_t v = __riscv_vle32_v_f32m4(input_data + i, vl);
+    v = __riscv_vfmax_vf_f32m4(v, 0.0f, vl);
+    __riscv_vse32_v_f32m4(output_data + i, v, vl);
+    i += vl;
+  }
+#else
   const auto input = MapAsVector(input_data, input_shape);
   auto output = MapAsVector(output_data, output_shape);
   output = input.cwiseMax(0.0f);
+#endif
 }
 
 inline void L2Normalization(const tflite::L2NormalizationParams& op_params,
@@ -1517,6 +1530,20 @@ inline void AddElementwise(int size, const ArithmeticParams& params,
   }
 #endif  // NEON
 
+  // RVSPOC S2601: vector add + clamp; vsetvl handles tail.
+#ifdef USE_RVV
+  while (i < size) {
+    size_t vl = __riscv_vsetvl_e32m4(static_cast<size_t>(size - i));
+    vfloat32m4_t a = __riscv_vle32_v_f32m4(input1_data + i, vl);
+    vfloat32m4_t b = __riscv_vle32_v_f32m4(input2_data + i, vl);
+    vfloat32m4_t x = __riscv_vfadd_vv_f32m4(a, b, vl);
+    x = __riscv_vfmax_vf_f32m4(x, params.float_activation_min, vl);
+    x = __riscv_vfmin_vf_f32m4(x, params.float_activation_max, vl);
+    __riscv_vse32_v_f32m4(output_data + i, x, vl);
+    i += vl;
+  }
+#endif
+
   for (; i < size; i++) {
     auto x = input1_data[i] + input2_data[i];
     output_data[i] = ActivationFunctionWithMinMax(
@@ -1601,6 +1628,49 @@ inline void AddElementwise(int size, const ArithmeticParams& params,
     vst1_u8(output_data + i, clamped);
   }
 #endif  // NEON
+
+  // RVSPOC S2601: vector load + zext + offset-add, scalar requantisation
+  // (bit-exact with the scalar fallback below).
+#ifdef USE_RVV
+  while (i < size) {
+    size_t vl = __riscv_vsetvl_e32m4(static_cast<size_t>(size - i));
+    vuint8m1_t v_in1_u8 = __riscv_vle8_v_u8m1(input1_data + i, vl);
+    vuint8m1_t v_in2_u8 = __riscv_vle8_v_u8m1(input2_data + i, vl);
+    vint32m4_t v_in1 = __riscv_vreinterpret_v_u32m4_i32m4(
+        __riscv_vzext_vf4_u32m4(v_in1_u8, vl));
+    vint32m4_t v_in2 = __riscv_vreinterpret_v_u32m4_i32m4(
+        __riscv_vzext_vf4_u32m4(v_in2_u8, vl));
+    v_in1 = __riscv_vadd_vx_i32m4(v_in1, params.input1_offset, vl);
+    v_in2 = __riscv_vadd_vx_i32m4(v_in2, params.input2_offset, vl);
+    int32_t in1_buf[64], in2_buf[64];
+    __riscv_vse32_v_i32m4(in1_buf, v_in1, vl);
+    __riscv_vse32_v_i32m4(in2_buf, v_in2, vl);
+    for (size_t j = 0; j < vl; ++j) {
+      const int32_t shifted_input1_val =
+          in1_buf[j] * (1 << params.left_shift);
+      const int32_t shifted_input2_val =
+          in2_buf[j] * (1 << params.left_shift);
+      const int32_t scaled_input1_val =
+          MultiplyByQuantizedMultiplierSmallerThanOneExp(
+              shifted_input1_val, params.input1_multiplier,
+              params.input1_shift);
+      const int32_t scaled_input2_val =
+          MultiplyByQuantizedMultiplierSmallerThanOneExp(
+              shifted_input2_val, params.input2_multiplier,
+              params.input2_shift);
+      const int32_t raw_sum = scaled_input1_val + scaled_input2_val;
+      const int32_t raw_output =
+          MultiplyByQuantizedMultiplierSmallerThanOneExp(
+              raw_sum, params.output_multiplier, params.output_shift) +
+          params.output_offset;
+      const int32_t clamped_output =
+          std::min(params.quantized_activation_max,
+                   std::max(params.quantized_activation_min, raw_output));
+      output_data[i + j] = static_cast<uint8_t>(clamped_output);
+    }
+    i += vl;
+  }
+#endif  // USE_RVV
 
   for (; i < size; ++i) {
     const int32_t input1_val = params.input1_offset + input1_data[i];
@@ -1753,6 +1823,19 @@ inline void AddScalarBroadcast(int size, const ArithmeticParams& params,
     vst1q_f32(output_data + i, clamped);
   }
 #endif  // NEON
+
+  // RVSPOC S2601: scalar broadcast add + clamp.
+#ifdef USE_RVV
+  while (i < size) {
+    size_t vl = __riscv_vsetvl_e32m4(static_cast<size_t>(size - i));
+    vfloat32m4_t v_in = __riscv_vle32_v_f32m4(input2_data + i, vl);
+    vfloat32m4_t v_out = __riscv_vfadd_vf_f32m4(v_in, broadcast_value, vl);
+    v_out = __riscv_vfmax_vf_f32m4(v_out, params.float_activation_min, vl);
+    v_out = __riscv_vfmin_vf_f32m4(v_out, params.float_activation_max, vl);
+    __riscv_vse32_v_f32m4(output_data + i, v_out, vl);
+    i += vl;
+  }
+#endif
 
   for (; i < size; ++i) {
     auto x = broadcast_value + input2_data[i];
@@ -1942,6 +2025,20 @@ inline void MulElementwise(int size, const ArithmeticParams& params,
     vst1q_f32(output_data + i, x);
   }
 #endif  // NEON
+
+  // RVSPOC S2601: vector mul + clamp.
+#ifdef USE_RVV
+  while (i < size) {
+    size_t vl = __riscv_vsetvl_e32m4(static_cast<size_t>(size - i));
+    vfloat32m4_t a = __riscv_vle32_v_f32m4(input1_data + i, vl);
+    vfloat32m4_t b = __riscv_vle32_v_f32m4(input2_data + i, vl);
+    vfloat32m4_t x = __riscv_vfmul_vv_f32m4(a, b, vl);
+    x = __riscv_vfmax_vf_f32m4(x, output_activation_min, vl);
+    x = __riscv_vfmin_vf_f32m4(x, output_activation_max, vl);
+    __riscv_vse32_v_f32m4(output_data + i, x, vl);
+    i += vl;
+  }
+#endif
 
   for (; i < size; i++) {
     auto x = input1_data[i] * input2_data[i];
@@ -3124,6 +3221,23 @@ inline bool AveragePool(const PoolParams& params,
                 }
               }
 #endif
+              // RVSPOC S2601: u8 → u32 widen and accumulate.
+#ifdef USE_RVV
+              while (channel < tranche_depth) {
+                size_t vl = __riscv_vsetvl_e32m4(
+                    static_cast<size_t>(tranche_depth - channel));
+                vuint8m1_t v_in_u8 =
+                    __riscv_vle8_v_u8m1(input_channel_ptr, vl);
+                vuint32m4_t v_in_u32 =
+                    __riscv_vzext_vf4_u32m4(v_in_u8, vl);
+                vuint32m4_t v_acc =
+                    __riscv_vle32_v_u32m4(acc + channel, vl);
+                v_acc = __riscv_vadd_vv_u32m4(v_acc, v_in_u32, vl);
+                __riscv_vse32_v_u32m4(acc + channel, v_acc, vl);
+                input_channel_ptr += vl;
+                channel += vl;
+              }
+#endif
               for (; channel < tranche_depth; ++channel) {
                 acc[channel] += *input_channel_ptr++;
               }
@@ -3159,6 +3273,25 @@ inline bool AveragePool(const PoolParams& params,
             buf8 = vmin_u8(buf8, vdup_n_u8(params.quantized_activation_max));
             buf8 = vmax_u8(buf8, vdup_n_u8(params.quantized_activation_min));
             vst1_u8(output_ptr + channel, buf8);
+          }
+#endif
+          // RVSPOC S2601: rounded divide-by-filter_count + clamp (scalar
+          // inner because integer division is hairy under vector).
+#ifdef USE_RVV
+          while (channel < tranche_depth) {
+            size_t vl = __riscv_vsetvl_e8m1(
+                static_cast<size_t>(tranche_depth - channel));
+            uint8_t obuf[64];
+            for (size_t j = 0; j < vl; ++j) {
+              uint16_t a = (acc[channel + j] + filter_count / 2) /
+                           filter_count;
+              a = std::max<uint16_t>(a, params.quantized_activation_min);
+              a = std::min<uint16_t>(a, params.quantized_activation_max);
+              obuf[j] = static_cast<uint8_t>(a);
+            }
+            __riscv_vse8_v_u8m1(output_ptr + channel,
+                                 __riscv_vle8_v_u8m1(obuf, vl), vl);
+            channel += vl;
           }
 #endif
           for (; channel < tranche_depth; ++channel) {
@@ -3302,6 +3435,21 @@ inline void MaxPool(const PoolParams& params, const RuntimeShape& input_shape,
                 vst1_u8(acc + channel, acc_reg);
               }
 #endif
+              // RVSPOC S2601: u8 vector max-reduce.
+#ifdef USE_RVV
+              while (channel < tranche_depth) {
+                size_t vl = __riscv_vsetvl_e8m4(
+                    static_cast<size_t>(tranche_depth - channel));
+                vuint8m4_t v_acc =
+                    __riscv_vle8_v_u8m4(acc + channel, vl);
+                vuint8m4_t v_in =
+                    __riscv_vle8_v_u8m4(input_channel_ptr, vl);
+                v_acc = __riscv_vmaxu_vv_u8m4(v_acc, v_in, vl);
+                __riscv_vse8_v_u8m4(acc + channel, v_acc, vl);
+                input_channel_ptr += vl;
+                channel += vl;
+              }
+#endif
               for (; channel < tranche_depth; ++channel) {
                 acc[channel] = std::max(acc[channel], *input_channel_ptr++);
               }
@@ -3323,6 +3471,18 @@ inline void MaxPool(const PoolParams& params, const RuntimeShape& input_shape,
             a = vmin_u8(a, vdup_n_u8(params.quantized_activation_max));
             a = vmax_u8(a, vdup_n_u8(params.quantized_activation_min));
             vst1_u8(output_ptr + channel, a);
+          }
+#endif
+          // RVSPOC S2601: u8 vector clamp + store.
+#ifdef USE_RVV
+          while (channel < tranche_depth) {
+            size_t vl = __riscv_vsetvl_e8m4(
+                static_cast<size_t>(tranche_depth - channel));
+            vuint8m4_t a = __riscv_vle8_v_u8m4(acc + channel, vl);
+            a = __riscv_vminu_vx_u8m4(a, params.quantized_activation_max, vl);
+            a = __riscv_vmaxu_vx_u8m4(a, params.quantized_activation_min, vl);
+            __riscv_vse8_v_u8m4(output_ptr + channel, a, vl);
+            channel += vl;
           }
 #endif
           for (; channel < tranche_depth; ++channel) {
@@ -3458,6 +3618,60 @@ inline void SoftmaxImpl(const SoftmaxParams& params,
   MatchingFlatSize(input_shape, output_shape);
 
   const int logit_size = input_shape.Dims(input_shape.DimensionsCount() - 1);
+#if defined(__riscv_vector)
+  // RVSPOC S2601: per-batch vector reductions (max-reduce, sum-reduce,
+  // normalize divide). exp() stays scalar — RVV 1.0 has no native vexp,
+  // and a polynomial approximation would need careful tuning to stay
+  // within the spec's algo-level FP32 tolerance.
+  const float beta = params.beta;
+  for (int b = start_batch; b < end_batch; ++b) {
+    const float* in = input_data + b * logit_size;
+    float* out = output_data + b * logit_size;
+    // Pass 1: vector max-reduce over the logits.
+    size_t remaining = static_cast<size_t>(logit_size);
+    const size_t vl0 = __riscv_vsetvl_e32m4(remaining);
+    vfloat32m4_t v_max = __riscv_vfmv_v_f_f32m4(
+        -std::numeric_limits<float>::infinity(), vl0);
+    {
+      const float* p = in;
+      size_t r = remaining;
+      while (r > 0) {
+        size_t vl = __riscv_vsetvl_e32m4(r);
+        vfloat32m4_t v = __riscv_vle32_v_f32m4(p, vl);
+        v_max = __riscv_vfmax_vv_f32m4(v_max, v, vl);
+        p += vl; r -= vl;
+      }
+    }
+    vfloat32m1_t v_neg_inf = __riscv_vfmv_v_f_f32m1(
+        -std::numeric_limits<float>::infinity(), __riscv_vsetvl_e32m1(1));
+    vfloat32m1_t v_max_red =
+        __riscv_vfredmax_vs_f32m4_f32m1(v_max, v_neg_inf, vl0);
+    const float maxv = __riscv_vfmv_f_s_f32m1_f32(v_max_red);
+
+    // Pass 2: out[k] = exp((in[k] - maxv) * beta), accumulate sum scalar.
+    float sum = 0.0f;
+    for (int k = 0; k < logit_size; ++k) {
+      const float e = std::exp((in[k] - maxv) * beta);
+      out[k] = e;
+      sum += e;
+    }
+
+    // Pass 3: vector normalize.
+    const float inv_sum = 1.0f / sum;
+    {
+      float* p = out;
+      size_t r = static_cast<size_t>(logit_size);
+      while (r > 0) {
+        size_t vl = __riscv_vsetvl_e32m4(r);
+        vfloat32m4_t v = __riscv_vle32_v_f32m4(p, vl);
+        v = __riscv_vfmul_vf_f32m4(v, inv_sum, vl);
+        __riscv_vse32_v_f32m4(p, v, vl);
+        p += vl; r -= vl;
+      }
+    }
+  }
+  return;
+#else
   const MatrixMap<const float> in_mat(input_data + logit_size * start_batch,
                                       logit_size, end_batch - start_batch);
   MatrixMap<float> out_mat(output_data + logit_size * start_batch, logit_size,
@@ -3472,6 +3686,7 @@ inline void SoftmaxImpl(const SoftmaxParams& params,
   Eigen::Array<float, 1, Eigen::Dynamic> scale =
       out_mat.array().colwise().sum().inverse();
   out_mat.array().rowwise() *= scale;
+#endif
 }
 
 struct SoftmaxWorkerTask : cpu_backend_threadpool::Task {
@@ -3975,6 +4190,38 @@ template <typename T>
 inline void Logistic(const RuntimeShape& input_shape, const T* input_data,
                      const RuntimeShape& output_shape, T* output_data) {
   ruy::profiler::ScopeLabel label("Logistic");
+#if defined(__riscv_vector)
+  if constexpr (std::is_same_v<T, float>) {
+    // RVSPOC S2601: vector load/store with scalar logistic per element.
+    // RVV 1.0 has no native vexp; a polynomial approximation would need
+    // careful min-max tuning — for now use std::exp scalar inside the
+    // chunk so we stay bit-exact with Eigen's scalar fallback path.
+    const int size = input_shape.FlatSize();
+    const float* in = reinterpret_cast<const float*>(input_data);
+    float* out = reinterpret_cast<float*>(output_data);
+    int i = 0;
+    while (i < size) {
+      size_t vl = __riscv_vsetvl_e32m4(static_cast<size_t>(size - i));
+      float buf[64];
+      __riscv_vse32_v_f32m4(buf, __riscv_vle32_v_f32m4(in + i, vl), vl);
+      for (size_t j = 0; j < vl; ++j) {
+        const float x = buf[j];
+        // 1 / (1 + exp(-x)). Stable form: pos branch / neg branch to avoid
+        // overflow of exp.
+        if (x >= 0.0f) {
+          float e = std::exp(-x);
+          buf[j] = 1.0f / (1.0f + e);
+        } else {
+          float e = std::exp(x);
+          buf[j] = e / (1.0f + e);
+        }
+      }
+      __riscv_vse32_v_f32m4(out + i, __riscv_vle32_v_f32m4(buf, vl), vl);
+      i += vl;
+    }
+    return;
+  }
+#endif
   auto input_map = MapAsVector(input_data, input_shape);
   auto output_map = MapAsVector(output_data, output_shape);
   output_map.array() =
@@ -4090,6 +4337,26 @@ template <typename T>
 inline void Tanh(const RuntimeShape& input_shape, const T* input_data,
                  const RuntimeShape& output_shape, T* output_data) {
   ruy::profiler::ScopeLabel label("Tanh");
+#if defined(__riscv_vector)
+  if constexpr (std::is_same_v<T, float>) {
+    // RVSPOC S2601: vector load/store with scalar tanhf per element.
+    // Same hybrid as Logistic — vexp polynomial would replace the scalar
+    // inner; for now correctness + coverage matter more than perf.
+    const int size = input_shape.FlatSize();
+    const float* in = reinterpret_cast<const float*>(input_data);
+    float* out = reinterpret_cast<float*>(output_data);
+    int i = 0;
+    while (i < size) {
+      size_t vl = __riscv_vsetvl_e32m4(static_cast<size_t>(size - i));
+      float buf[64];
+      __riscv_vse32_v_f32m4(buf, __riscv_vle32_v_f32m4(in + i, vl), vl);
+      for (size_t j = 0; j < vl; ++j) buf[j] = std::tanh(buf[j]);
+      __riscv_vse32_v_f32m4(out + i, __riscv_vle32_v_f32m4(buf, vl), vl);
+      i += vl;
+    }
+    return;
+  }
+#endif
   auto input_map = MapAsVector(input_data, input_shape);
   auto output_map = MapAsVector(output_data, output_shape);
   output_map.array() = input_map.array().tanh();
@@ -5174,6 +5441,31 @@ inline void Quantize(int32_t multiplier, int32_t shift, int32_t total_size,
     vst1q_u8(output + i, result);
   }
 #endif
+  // RVSPOC S2601: vector load + scalar requantise per element + vector
+  // clamp + saturating-narrow store. Bit-exact with scalar fallback.
+#ifdef USE_RVV
+  while (i < total_size) {
+    size_t vl = __riscv_vsetvl_e32m4(static_cast<size_t>(total_size - i));
+    int32_t in_buf[64], out_buf[64];
+    __riscv_vse32_v_i32m4(in_buf, __riscv_vle32_v_i32m4(scratch + i, vl), vl);
+    for (size_t j = 0; j < vl; ++j) {
+      int32_t temp = MultiplyByQuantizedMultiplier(in_buf[j], multiplier,
+                                                   shift);
+      temp += output_zp;
+      if (temp > output_max) temp = output_max;
+      if (temp < output_min) temp = output_min;
+      out_buf[j] = temp;
+    }
+    // i32 → u8 saturating narrow via vnclipu (RVU saturating narrow,
+    // unsigned). Easier: scalar-cast since values already clamped to
+    // [output_min, output_max] which fits in u8.
+    uint8_t u8_buf[64];
+    for (size_t j = 0; j < vl; ++j) u8_buf[j] = static_cast<uint8_t>(out_buf[j]);
+    __riscv_vse8_v_u8m1(output + i,
+                         __riscv_vle8_v_u8m1(u8_buf, vl), vl);
+    i += vl;
+  }
+#endif
   for (; i < total_size; ++i) {
     int32_t temp = MultiplyByQuantizedMultiplier(scratch[i], multiplier, shift);
     temp += output_zp;
@@ -6107,6 +6399,20 @@ inline void HardSwish(const RuntimeShape& input_shape, const float* input_data,
     vst1q_f32(output_data + i, product);
   }
 #endif
+  // RVSPOC S2601: HardSwish(x) = x * min(6, max(0, x + 3)) / 6
+#ifdef USE_RVV
+  while (i < size) {
+    size_t vl = __riscv_vsetvl_e32m4(static_cast<size_t>(size - i));
+    vfloat32m4_t v = __riscv_vle32_v_f32m4(input_data + i, vl);
+    vfloat32m4_t v_reluish = __riscv_vfadd_vf_f32m4(v, 3.0f, vl);
+    v_reluish = __riscv_vfmax_vf_f32m4(v_reluish, 0.0f, vl);
+    v_reluish = __riscv_vfmin_vf_f32m4(v_reluish, 6.0f, vl);
+    vfloat32m4_t v_scaled = __riscv_vfmul_vf_f32m4(v, 1.0f / 6.0f, vl);
+    vfloat32m4_t v_out = __riscv_vfmul_vv_f32m4(v_scaled, v_reluish, vl);
+    __riscv_vse32_v_f32m4(output_data + i, v_out, vl);
+    i += vl;
+  }
+#endif
   for (; i < size; i++) {
     const float in = input_data[i];
     output_data[i] =
@@ -6400,6 +6706,23 @@ inline void Dequantize(const tflite::DequantizationParams& op_params,
     vst1q_f32(output_data + i + 4, result_high);
   }
 #endif  // NEON
+  // RVSPOC S2601: u8 → i32 (zext) → f32 → fma with scale + (-zp*scale).
+#ifdef USE_RVV
+  const float fscale = static_cast<float>(scale);
+  const float fzs = static_cast<float>(-zero_point * scale);
+  while (i < flat_size) {
+    size_t vl = __riscv_vsetvl_e32m4(static_cast<size_t>(flat_size - i));
+    vuint8m1_t v_in_u8 = __riscv_vle8_v_u8m1(input_data + i, vl);
+    vuint32m4_t v_in_u32 = __riscv_vzext_vf4_u32m4(v_in_u8, vl);
+    vfloat32m4_t v_f = __riscv_vfcvt_f_xu_v_f32m4(v_in_u32, vl);
+    // result = f32_val * scale + (-zp * scale)
+    vfloat32m4_t v_out =
+        __riscv_vfmadd_vf_f32m4(v_f, fscale, __riscv_vfmv_v_f_f32m4(fzs, vl),
+                                vl);
+    __riscv_vse32_v_f32m4(output_data + i, v_out, vl);
+    i += vl;
+  }
+#endif
   for (; i < flat_size; ++i) {
     const int32_t val = input_data[i];
     const float result = static_cast<float>(scale * (val - zero_point));
@@ -7241,6 +7564,16 @@ inline void MaximumElementwise(int size, const ArithmeticParams& params,
     vst1q_s8(output_data + i, max_data);
   }
 #endif  // USE_NEON
+  // RVSPOC S2601: vector max.
+#ifdef USE_RVV
+  while (i < size) {
+    size_t vl = __riscv_vsetvl_e8m4(static_cast<size_t>(size - i));
+    vint8m4_t a = __riscv_vle8_v_i8m4(input1_data + i, vl);
+    vint8m4_t b = __riscv_vle8_v_i8m4(input2_data + i, vl);
+    __riscv_vse8_v_i8m4(output_data + i, __riscv_vmax_vv_i8m4(a, b, vl), vl);
+    i += vl;
+  }
+#endif
   for (; i < size; ++i) {
     const int8_t input1_val = input1_data[i];
     const int8_t input2_val = input2_data[i];
@@ -7264,6 +7597,16 @@ inline void MaximumScalarBroadcast(int size, const ArithmeticParams& params,
     vst1q_s8(output_data + i, max_data);
   }
 #endif  // USE_NEON
+  // RVSPOC S2601: vector max with scalar broadcast.
+#ifdef USE_RVV
+  while (i < size) {
+    size_t vl = __riscv_vsetvl_e8m4(static_cast<size_t>(size - i));
+    vint8m4_t v_in2 = __riscv_vle8_v_i8m4(input2_data + i, vl);
+    __riscv_vse8_v_i8m4(output_data + i,
+                         __riscv_vmax_vx_i8m4(v_in2, input1_data, vl), vl);
+    i += vl;
+  }
+#endif
   for (; i < size; ++i) {
     const int8_t input2_val = input2_data[i];
     output_data[i] = std::max(input1_data, input2_val);
@@ -7285,6 +7628,16 @@ inline void MinimumElementwise(int size, const ArithmeticParams& params,
     vst1q_s8(output_data + i, min_data);
   }
 #endif  // USE_NEON
+  // RVSPOC S2601: vector min.
+#ifdef USE_RVV
+  while (i < size) {
+    size_t vl = __riscv_vsetvl_e8m4(static_cast<size_t>(size - i));
+    vint8m4_t a = __riscv_vle8_v_i8m4(input1_data + i, vl);
+    vint8m4_t b = __riscv_vle8_v_i8m4(input2_data + i, vl);
+    __riscv_vse8_v_i8m4(output_data + i, __riscv_vmin_vv_i8m4(a, b, vl), vl);
+    i += vl;
+  }
+#endif
   for (; i < size; ++i) {
     const int8_t input1_val = input1_data[i];
     const int8_t input2_val = input2_data[i];
@@ -7308,6 +7661,16 @@ inline void MinimumScalarBroadcast(int size, const ArithmeticParams& params,
     vst1q_s8(output_data + i, min_data);
   }
 #endif  // USE_NEON
+  // RVSPOC S2601: vector min with scalar broadcast.
+#ifdef USE_RVV
+  while (i < size) {
+    size_t vl = __riscv_vsetvl_e8m4(static_cast<size_t>(size - i));
+    vint8m4_t v_in2 = __riscv_vle8_v_i8m4(input2_data + i, vl);
+    __riscv_vse8_v_i8m4(output_data + i,
+                         __riscv_vmin_vx_i8m4(v_in2, input1_data, vl), vl);
+    i += vl;
+  }
+#endif
   for (; i < size; ++i) {
     const int8_t input2_val = input2_data[i];
     output_data[i] = std::min(input1_data, input2_val);
@@ -7435,6 +7798,20 @@ inline void PReluScalarBroadcast(int size, const ArithmeticParams& params,
     vst1q_f32(output_data + i, result);
   }
 #endif  // USE_NEON
+  // RVSPOC S2601: PReLU = x >= 0 ? x : x * alpha. Computed as
+  // result = (x * alpha) merged with x where x >= 0, using mask-merge.
+#ifdef USE_RVV
+  while (i < size) {
+    size_t vl = __riscv_vsetvl_e32m4(static_cast<size_t>(size - i));
+    vfloat32m4_t v_in = __riscv_vle32_v_f32m4(input_data + i, vl);
+    vfloat32m4_t v_neg = __riscv_vfmul_vf_f32m4(v_in, alpha, vl);
+    // Mask of lanes where input >= 0
+    vbool8_t v_pos = __riscv_vmfge_vf_f32m4_b8(v_in, 0.0f, vl);
+    vfloat32m4_t v_out = __riscv_vmerge_vvm_f32m4(v_neg, v_in, v_pos, vl);
+    __riscv_vse32_v_f32m4(output_data + i, v_out, vl);
+    i += vl;
+  }
+#endif
   for (; i < size; ++i) {
     const float input = input_data[i];
     output_data[i] = input >= 0.f ? input : input * alpha;
@@ -7489,6 +7866,19 @@ inline void PReluElementWise(int flat_size, const ArithmeticParams& params,
     vst1q_f32(output_data + i, result);
   }
 #endif  // USE_NEON
+  // RVSPOC S2601: per-element alpha variant of PReLU.
+#ifdef USE_RVV
+  while (i < flat_size) {
+    size_t vl = __riscv_vsetvl_e32m4(static_cast<size_t>(flat_size - i));
+    vfloat32m4_t v_in = __riscv_vle32_v_f32m4(input_data + i, vl);
+    vfloat32m4_t v_alpha = __riscv_vle32_v_f32m4(alpha_data + i, vl);
+    vfloat32m4_t v_neg = __riscv_vfmul_vv_f32m4(v_in, v_alpha, vl);
+    vbool8_t v_pos = __riscv_vmfge_vf_f32m4_b8(v_in, 0.0f, vl);
+    vfloat32m4_t v_out = __riscv_vmerge_vvm_f32m4(v_neg, v_in, v_pos, vl);
+    __riscv_vse32_v_f32m4(output_data + i, v_out, vl);
+    i += vl;
+  }
+#endif
   for (; i < flat_size; ++i) {
     const float input = input_data[i];
     const float alpha = alpha_data[i];
