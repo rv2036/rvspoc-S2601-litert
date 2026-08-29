@@ -31,6 +31,7 @@ limitations under the License.
 #include "tflite/profiling/memory_info.h"
 #include "tflite/profiling/memory_usage_monitor.h"
 #include "tflite/tools/benchmark/benchmark_params.h"
+#include "tflite/tools/benchmark/stat_with_percentiles.h"
 #include "tflite/tools/command_line_flags.h"
 
 namespace tflite {

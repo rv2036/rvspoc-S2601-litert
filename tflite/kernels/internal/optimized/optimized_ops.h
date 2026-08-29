@@ -55,6 +55,7 @@ limitations under the License.
 #include "tflite/kernels/internal/optimized/im2col_utils.h"
 #include "tflite/kernels/internal/optimized/neon_check.h"
 #include "tflite/kernels/internal/optimized/optimized_ops_utils.h"
+#include "tflite/kernels/internal/optimized/rvv_ops.h"
 #include "tflite/kernels/internal/quantization_util.h"
 #include "tflite/kernels/internal/reference/reference_ops.h"
 #include "tflite/kernels/internal/strided_slice_logic.h"
@@ -1478,7 +1479,11 @@ inline void AddElementwise(int size, const ArithmeticParams& params,
                            float* output_data) {
   int i = 0;
 
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::AddFloat(size, input1_data, input2_data, params.float_activation_min,
+                params.float_activation_max, output_data);
+  return;
+#elif defined(USE_NEON)
   const auto activation_min = vdupq_n_f32(params.float_activation_min);
   const auto activation_max = vdupq_n_f32(params.float_activation_max);
   for (; i <= size - 16; i += 16) {
@@ -1515,7 +1520,7 @@ inline void AddElementwise(int size, const ArithmeticParams& params,
     x = vminq_f32(activation_max, x);
     vst1q_f32(output_data + i, x);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
 
   for (; i < size; i++) {
     auto x = input1_data[i] + input2_data[i];
@@ -1735,7 +1740,12 @@ inline void AddScalarBroadcast(int size, const ArithmeticParams& params,
                                float broadcast_value, const float* input2_data,
                                float* output_data) {
   int i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::AddScalarFloat(size, broadcast_value, input2_data,
+                      params.float_activation_min,
+                      params.float_activation_max, output_data);
+  return;
+#elif defined(USE_NEON)
   const float32x4_t output_activation_min_vector =
       vdupq_n_f32(params.float_activation_min);
   const float32x4_t output_activation_max_vector =
@@ -1752,7 +1762,7 @@ inline void AddScalarBroadcast(int size, const ArithmeticParams& params,
                   vminq_f32(output_activation_max_vector, output));
     vst1q_f32(output_data + i, clamped);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
 
   for (; i < size; ++i) {
     auto x = broadcast_value + input2_data[i];
@@ -1900,7 +1910,11 @@ inline void MulElementwise(int size, const ArithmeticParams& params,
   const float output_activation_max = params.float_activation_max;
 
   int i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::MulFloat(size, input1_data, input2_data, output_activation_min,
+                output_activation_max, output_data);
+  return;
+#elif defined(USE_NEON)
   const auto activation_min = vdupq_n_f32(output_activation_min);
   const auto activation_max = vdupq_n_f32(output_activation_max);
   for (; i <= size - 16; i += 16) {
@@ -1941,7 +1955,7 @@ inline void MulElementwise(int size, const ArithmeticParams& params,
 
     vst1q_f32(output_data + i, x);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
 
   for (; i < size; i++) {
     auto x = input1_data[i] * input2_data[i];
@@ -1959,7 +1973,10 @@ inline void MulElementwise(int32_t n, const ArithmeticParams& params,
 
   int32_t i = 0;
 
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::MulInt32(n, lhs, rhs, activation_min_val, activation_max_val, out);
+  return;
+#elif defined(USE_NEON)
   const int32x4_t activation_min = vdupq_n_s32(activation_min_val);
   const int32x4_t activation_max = vdupq_n_s32(activation_max_val);
 
@@ -2168,7 +2185,7 @@ inline void MulElementwise(int size, const ArithmeticParams& params,
                 vmin_u8(output_activation_max_vector, vqmovun_s16(p)));
     vst1_u8(output_data + i, clamped);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
 
   for (; i < size; ++i) {
     const int32_t input1_val = params.input1_offset + input1_data[i];
@@ -2262,7 +2279,12 @@ inline void MulSimpleBroadcast(int size, const ArithmeticParams& params,
                                const float broadcast_value,
                                const float* input2_data, float* output_data) {
   int i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::MulScalarFloat(size, broadcast_value, input2_data,
+                      params.float_activation_min,
+                      params.float_activation_max, output_data);
+  return;
+#elif defined(USE_NEON)
   const float32x4_t output_activation_min_vector =
       vdupq_n_f32(params.float_activation_min);
   const float32x4_t output_activation_max_vector =
@@ -2279,7 +2301,7 @@ inline void MulSimpleBroadcast(int size, const ArithmeticParams& params,
                   vminq_f32(output_activation_max_vector, output));
     vst1q_f32(output_data + i, clamped);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
 
   for (; i < size; ++i) {
     float x = broadcast_value * input2_data[i];
@@ -6059,7 +6081,10 @@ inline void HardSwish(const RuntimeShape& input_shape, const float* input_data,
   ruy::profiler::ScopeLabel label("HardSwish/Float");
   auto size = MatchingFlatSize(input_shape, output_shape);
   int i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::HardSwishFloat(size, input_data, output_data);
+  return;
+#elif defined(USE_NEON)
   const float32x4_t zero = vdupq_n_f32(0.0f);
   const float32x4_t three = vdupq_n_f32(3.0f);
   const float32x4_t six = vdupq_n_f32(6.0f);
@@ -6106,7 +6131,7 @@ inline void HardSwish(const RuntimeShape& input_shape, const float* input_data,
     const float32x4_t product = vmulq_f32(in_scaled, in_reluish);
     vst1q_f32(output_data + i, product);
   }
-#endif
+#endif  // __riscv_vector / USE_NEON
   for (; i < size; i++) {
     const float in = input_data[i];
     output_data[i] =
