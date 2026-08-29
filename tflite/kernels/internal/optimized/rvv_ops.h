@@ -86,8 +86,10 @@ limitations under the License.
 #define __riscv_vmul_vx_i32m1 vmul_vx_i32m1
 #define __riscv_vmacc_vv_i32m1 vmacc_vv_i32m1
 #define __riscv_vmv_v_x_i32m1 vmv_v_x_i32m1
+#define __riscv_vmv_v_x_i64m1 vmv_v_x_i64m1
 #define __riscv_vmv_v_x_i8m1 vmv_v_x_i8m1
 #define __riscv_vmv_x_s_i32m1_i32 vmv_x_s_i32m1_i32
+#define __riscv_vmv_x_s_i64m1_i64 vmv_x_s_i64m1_i64
 #define __riscv_vmv_x_s_i8m1_i8 vmv_x_s_i8m1_i8
 #define __riscv_vmv_v_x_u8m1 vmv_v_x_u8m1
 #define __riscv_vmv_x_s_u8m1_u8 vmv_x_s_u8m1_u8
@@ -97,6 +99,8 @@ limitations under the License.
   vredmaxu_vs_u8m1_u8m1(seed, values, seed, vl)
 #define __riscv_vredsum_vs_i32m1_i32m1(values, seed, vl) \
   vredsum_vs_i32m1_i32m1(seed, values, seed, vl)
+#define __riscv_vwredsum_vs_i32m1_i64m1(values, seed, vl) \
+  vwredsum_vs_i32m1_i64m1(seed, values, seed, vl)
 #define __riscv_vreinterpret_v_u32m1_i32m1 vreinterpret_v_u32m1_i32m1
 #define __riscv_vsext_vf2_i32m1 vsext_vf2_i32m1
 #define __riscv_vsext_vf4_i32m1 vsext_vf4_i32m1
@@ -796,6 +800,29 @@ inline int32_t DotProductInt8(size_t size, const int8_t* input1,
   return sum;
 }
 
+inline void SumAndSquareInt16(size_t size, const int16_t* input,
+                              int64_t* sum, int64_t* sum_square) {
+  int64_t total = 0;
+  int64_t total_square = 0;
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e16mf2(size);
+    const vint16mf2_t values = __riscv_vle16_v_i16mf2(input, vl);
+    const vint32m1_t wide = __riscv_vsext_vf2_i32m1(values, vl);
+    const vint32m1_t square = __riscv_vwmul_vv_i32m1(values, values, vl);
+    const vint64m1_t sum_seed = __riscv_vmv_v_x_i64m1(total, 1);
+    const vint64m1_t square_seed =
+        __riscv_vmv_v_x_i64m1(total_square, 1);
+    total = __riscv_vmv_x_s_i64m1_i64(
+        __riscv_vwredsum_vs_i32m1_i64m1(wide, sum_seed, vl));
+    total_square = __riscv_vmv_x_s_i64m1_i64(
+        __riscv_vwredsum_vs_i32m1_i64m1(square, square_seed, vl));
+    input += vl;
+    size -= vl;
+  }
+  *sum = total;
+  *sum_square = total_square;
+}
+
 inline void SubFromOneFloat(size_t size, const float* input, float* output) {
   while (size != 0) {
     const size_t vl = __riscv_vsetvl_e32m1(size);
@@ -1279,14 +1306,17 @@ inline void AffineQuantizeInt16(size_t size, const float* input, float scale,
 #undef __riscv_vmul_vx_i32m1
 #undef __riscv_vmacc_vv_i32m1
 #undef __riscv_vmv_v_x_i32m1
+#undef __riscv_vmv_v_x_i64m1
 #undef __riscv_vmv_v_x_i8m1
 #undef __riscv_vmv_x_s_i32m1_i32
+#undef __riscv_vmv_x_s_i64m1_i64
 #undef __riscv_vmv_x_s_i8m1_i8
 #undef __riscv_vmv_v_x_u8m1
 #undef __riscv_vmv_x_s_u8m1_u8
 #undef __riscv_vredmax_vs_i8m1_i8m1
 #undef __riscv_vredmaxu_vs_u8m1_u8m1
 #undef __riscv_vredsum_vs_i32m1_i32m1
+#undef __riscv_vwredsum_vs_i32m1_i64m1
 #undef __riscv_vreinterpret_v_u32m1_i32m1
 #undef __riscv_vsext_vf2_i32m1
 #undef __riscv_vsext_vf4_i32m1

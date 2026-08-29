@@ -557,6 +557,19 @@ TEST(RvvOpsTest, TensorUtilityKernelsHandleTail) {
     EXPECT_FLOAT_EQ(output[i], (lhs[i] - mean) * 0.25f);
   }
 
+  int64_t sum_i16;
+  int64_t sum_square_i16;
+  rvv::SumAndSquareInt16(kTestSize, lhs_i16.data(), &sum_i16,
+                          &sum_square_i16);
+  int64_t expected_sum_i16 = 0;
+  int64_t expected_sum_square_i16 = 0;
+  for (int16_t value : lhs_i16) {
+    expected_sum_i16 += value;
+    expected_sum_square_i16 += static_cast<int32_t>(value) * value;
+  }
+  EXPECT_EQ(sum_i16, expected_sum_i16);
+  EXPECT_EQ(sum_square_i16, expected_sum_square_i16);
+
   rvv::MultiplyInt16RoundingDivideByPOT(
       kTestSize, lhs_i16.data(), rhs_i16.data(), 7, output_i16.data());
   for (size_t i = 0; i < kTestSize; ++i) {

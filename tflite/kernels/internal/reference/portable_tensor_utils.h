@@ -454,9 +454,52 @@ void ApplyLayerNorm(const int16_t* input, const int16_t* layer_norm_weights,
                     const int32_t* bias, int32_t layer_norm_scale_a,
                     int32_t layer_norm_scale_b, int32_t variance_limit,
                     int n_batch, int n_input, int16_t* output) {
+#if defined(__riscv_vector)
+  constexpr int32_t kTwoToPower20 = 1 << 20;
+  for (int batch = 0; batch < n_batch; ++batch) {
+    int64_t sum;
+    int64_t sum_square;
+    optimized_ops::rvv::SumAndSquareInt16(
+        n_input, input + batch * n_input, &sum, &sum_square);
+    const int32_t mean =
+        static_cast<int32_t>(sum * 1024 / n_input);
+    const int32_t variance_factor = kTwoToPower20 / n_input;
+    const int64_t variance =
+        sum_square * variance_factor - static_cast<int64_t>(mean) * mean;
+    int32_t scaled_variance =
+        static_cast<int32_t>(variance / kTwoToPower20);
+    if (scaled_variance < 1) {
+      scaled_variance = variance_limit;
+    }
+    int32_t inverse_stddev_multiplier;
+    int inverse_stddev_shift;
+    GetInvSqrtQuantizedMultiplierExp(scaled_variance, /*reverse_shift=*/-1,
+                                     &inverse_stddev_multiplier,
+                                     &inverse_stddev_shift);
+    for (int j = 0; j < n_input; ++j) {
+      const int index = batch * n_input + j;
+      const int32_t shifted = 1024 * static_cast<int32_t>(input[index]) - mean;
+      const int32_t rescaled = MultiplyByQuantizedMultiplier(
+          shifted, inverse_stddev_multiplier, inverse_stddev_shift);
+      const int64_t weighted =
+          static_cast<int64_t>(rescaled) * layer_norm_weights[j] + bias[j];
+      const int32_t rounded = static_cast<int32_t>(
+          (weighted > 0 ? weighted + 512 : weighted - 512) / 1024);
+      int32_t value = MultiplyByQuantizedMultiplier(
+          rounded, layer_norm_scale_a, layer_norm_scale_b + 12);
+      value = std::min(
+          std::max(static_cast<int32_t>(
+                       std::numeric_limits<int16_t>::min()),
+                   value),
+          static_cast<int32_t>(std::numeric_limits<int16_t>::max()));
+      output[index] = static_cast<int16_t>(value);
+    }
+  }
+#else
   PortableApplyLayerNorm(input, layer_norm_weights, bias, layer_norm_scale_a,
                          layer_norm_scale_b, variance_limit, n_batch, n_input,
                          output);
+#endif
 }
 
 void ApplyLayerNormFloat(const int16_t* input,
