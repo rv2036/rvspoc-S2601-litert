@@ -513,6 +513,21 @@ TEST(RvvOpsTest, TensorUtilityKernelsHandleTail) {
     EXPECT_LE(value, 1200);
     EXPECT_GE(value, -1200);
   }
+
+  std::array<float, kTestSize> zero_float{};
+  std::array<int8_t, kTestSize> zero_i8{};
+  zero_float[4] = -0.0f;
+  EXPECT_TRUE(rvv::IsZeroFloat(kTestSize, zero_float.data()));
+  EXPECT_TRUE(rvv::IsZeroInt8(kTestSize, zero_i8.data()));
+  zero_float[31] = 0.5f;
+  zero_i8[35] = -1;
+  EXPECT_FALSE(rvv::IsZeroFloat(kTestSize, zero_float.data()));
+  EXPECT_FALSE(rvv::IsZeroInt8(kTestSize, zero_i8.data()));
+
+  rvv::SubFromOneInt16(kTestSize, lhs_i16.data(), output_i16.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(output_i16[i], static_cast<int16_t>(32767 ^ lhs_i16[i]));
+  }
 }
 
 #else

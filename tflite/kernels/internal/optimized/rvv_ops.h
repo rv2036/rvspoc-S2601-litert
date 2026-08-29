@@ -69,6 +69,8 @@ limitations under the License.
 #define __riscv_vmerge_vvm_f32m1(op1, op2, mask, vl) \
   vmerge_vvm_f32m1(mask, op1, op2, vl)
 #define __riscv_vmfge_vf_f32m1_b32 vmfge_vf_f32m1_b32
+#define __riscv_vmfne_vf_f32m1_b32 vmfne_vf_f32m1_b32
+#define __riscv_vfirst_m_b32 vfirst_m_b32
 #define __riscv_vmax_vv_i8m1 vmax_vv_i8m1
 #define __riscv_vmax_vx_i8m1 vmax_vx_i8m1
 #define __riscv_vmax_vx_i32m1 vmax_vx_i32m1
@@ -103,6 +105,7 @@ limitations under the License.
 #define __riscv_vsadd_vv_i16mf2 vsadd_vv_i16mf2
 #define __riscv_vmax_vx_i16mf2 vmax_vx_i16mf2
 #define __riscv_vmin_vx_i16mf2 vmin_vx_i16mf2
+#define __riscv_vxor_vx_i16mf2 vxor_vx_i16mf2
 #endif
 
 namespace tflite {
@@ -759,6 +762,49 @@ inline void AddSaturatingInt16(size_t size, const int16_t* input1,
   }
 }
 
+inline bool IsZeroFloat(size_t size, const float* input) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    const vfloat32m1_t value = __riscv_vle32_v_f32m1(input, vl);
+    if (__riscv_vfirst_m_b32(
+            __riscv_vmfne_vf_f32m1_b32(value, 0.0f, vl), vl) >= 0) {
+      return false;
+    }
+    input += vl;
+    size -= vl;
+  }
+  return true;
+}
+
+inline bool IsZeroInt8(size_t size, const int8_t* input) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e8m1(size);
+    const vuint8m1_t value =
+        __riscv_vle8_v_u8m1(reinterpret_cast<const uint8_t*>(input), vl);
+    const vuint8m1_t seed = __riscv_vmv_v_x_u8m1(0, vl);
+    if (__riscv_vmv_x_s_u8m1_u8(
+            __riscv_vredmaxu_vs_u8m1_u8m1(value, seed, vl)) != 0) {
+      return false;
+    }
+    input += vl;
+    size -= vl;
+  }
+  return true;
+}
+
+inline void SubFromOneInt16(size_t size, const int16_t* input,
+                            int16_t* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e16mf2(size);
+    const vint16mf2_t value = __riscv_vle16_v_i16mf2(input, vl);
+    __riscv_vse16_v_i16mf2(
+        output, __riscv_vxor_vx_i16mf2(value, 32767, vl), vl);
+    input += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
 inline void AccumulateInt8ToInt32(size_t size, const int8_t* input,
                                   int32_t* accumulator) {
   while (size != 0) {
@@ -1012,6 +1058,8 @@ inline void AffineQuantizeInt16(size_t size, const float* input, float scale,
 #undef __riscv_vfredosum_vs_f32m1_f32m1
 #undef __riscv_vmerge_vvm_f32m1
 #undef __riscv_vmfge_vf_f32m1_b32
+#undef __riscv_vmfne_vf_f32m1_b32
+#undef __riscv_vfirst_m_b32
 #undef __riscv_vmax_vv_i8m1
 #undef __riscv_vmax_vx_i8m1
 #undef __riscv_vmax_vx_i32m1
@@ -1043,6 +1091,7 @@ inline void AffineQuantizeInt16(size_t size, const float* input, float scale,
 #undef __riscv_vsadd_vv_i16mf2
 #undef __riscv_vmax_vx_i16mf2
 #undef __riscv_vmin_vx_i16mf2
+#undef __riscv_vxor_vx_i16mf2
 #endif
 
 #endif  // defined(__riscv_vector)

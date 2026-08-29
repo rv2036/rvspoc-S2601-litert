@@ -30,12 +30,20 @@ namespace tensor_utils {
 
 // Check if all entries of a vector are zero for float.
 bool IsZeroVector(const float* vector, int v_size) {
+#if defined(__riscv_vector)
+  return optimized_ops::rvv::IsZeroFloat(v_size, vector);
+#else
   return PortableIsZeroVector(vector, v_size);
+#endif
 }
 
 // Check if all entries of a vector are zero for int8_t.
 bool IsZeroVector(const int8_t* vector, int v_size) {
+#if defined(__riscv_vector)
+  return optimized_ops::rvv::IsZeroInt8(v_size, vector);
+#else
   return PortableIsZeroVector(vector, v_size);
+#endif
 }
 
 void SymmetricQuantizeFloats(const float* values, const int size,
@@ -101,10 +109,39 @@ void MatrixBatchVectorMultiplyAccumulate(
     int n_batch, float* __restrict__ result, const float* per_channel_scale,
     const int32_t* input_offset, int32_t* scratch, int32_t* row_sums,
     bool* compute_row_sums, CpuBackendContext* context) {
+#if defined(__riscv_vector)
+  if (input_offset == nullptr) {
+    MatrixBatchVectorMultiplyAccumulate(matrix, m_rows, m_cols, vectors,
+                                        scaling_factors, n_batch, result);
+    return;
+  }
+  if (compute_row_sums == nullptr || *compute_row_sums) {
+    for (int row = 0; row < m_rows; ++row) {
+      row_sums[row] =
+          optimized_ops::rvv::SumInt8(m_cols, matrix + row * m_cols);
+    }
+    if (compute_row_sums != nullptr) {
+      *compute_row_sums = false;
+    }
+  }
+  for (int batch = 0; batch < n_batch; ++batch) {
+    for (int row = 0; row < m_rows; ++row) {
+      int32_t dot_product = optimized_ops::rvv::DotProductInt8(
+          m_cols, matrix + row * m_cols, vectors + batch * m_cols);
+      dot_product -= row_sums[row] * input_offset[batch];
+      float scale = scaling_factors[batch];
+      if (per_channel_scale != nullptr) {
+        scale *= per_channel_scale[row];
+      }
+      result[batch * m_rows + row] += dot_product * scale;
+    }
+  }
+#else
   PortableMatrixBatchVectorMultiplyAccumulate(
       matrix, m_rows, m_cols, vectors, scaling_factors, n_batch, result,
       per_channel_scale, input_offset, scratch, row_sums, compute_row_sums,
       context);
+#endif
 }
 
 void MatrixBatchVectorMultiplyAccumulate(const int8_t* __restrict__ matrix,
@@ -114,8 +151,13 @@ void MatrixBatchVectorMultiplyAccumulate(const int8_t* __restrict__ matrix,
                                          int n_batch, int32_t* scratch,
                                          float* __restrict__ result,
                                          CpuBackendContext* context) {
+#if defined(__riscv_vector)
+  MatrixBatchVectorMultiplyAccumulate(matrix, m_rows, m_cols, vector,
+                                      scaling_factors, n_batch, result);
+#else
   PortableMatrixBatchVectorMultiplyAccumulate(matrix, m_rows, m_cols, vector,
                                               scaling_factors, n_batch, result);
+#endif
 }
 
 void SparseMatrixBatchVectorMultiplyAccumulate1x4(
@@ -341,7 +383,11 @@ void Sub1Vector(const float* vector, int v_size, float* result) {
 }
 
 void Sub1Vector(const int16_t* vector, int v_size, int16_t* result) {
+#if defined(__riscv_vector)
+  optimized_ops::rvv::SubFromOneInt16(v_size, vector, result);
+#else
   PortableSub1Vector(vector, v_size, result);
+#endif
 }
 
 // Multiply all elements of vector with a scalar.
