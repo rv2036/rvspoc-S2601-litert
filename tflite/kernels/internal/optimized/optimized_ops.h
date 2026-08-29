@@ -20,6 +20,7 @@ limitations under the License.
 #include <sys/types.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -6324,6 +6325,30 @@ inline void HardSwish(const HardSwishParams& params,
   const int flat_size = MatchingFlatSize(input_shape, output_shape);
 
   int i = 0;
+#if defined(__riscv_vector)
+  // Quantized inputs have only 256 possible bit patterns. For sufficiently
+  // large tensors, amortize an exact reference-generated table and use RVV
+  // indexed loads for the hot loop. Small tensors retain the scalar path to
+  // avoid table setup overhead.
+  if (flat_size >= 16384) {
+    static constexpr std::array<uint8_t, 256> kInputTable = [] {
+      std::array<uint8_t, 256> values{};
+      for (int value = 0; value < 256; ++value) {
+        values[value] = static_cast<uint8_t>(value);
+      }
+      return values;
+    }();
+    std::array<uint8_t, 256> output_table;
+    const RuntimeShape table_shape{256};
+    reference_ops::HardSwish(
+        params, table_shape, reinterpret_cast<const T*>(kInputTable.data()),
+        table_shape, reinterpret_cast<T*>(output_table.data()));
+    rvv::LookupTableUint8(
+        flat_size, reinterpret_cast<const uint8_t*>(input_data),
+        output_table.data(), reinterpret_cast<uint8_t*>(output_data));
+    return;
+  }
+#endif
   // This code heavily uses NEON saturating left shifts (vqshl*) with shift
   // amounts that can be zero, in which case we rely on the correct behavior
   // of a left shift by zero returning just its first operand unmodified.
