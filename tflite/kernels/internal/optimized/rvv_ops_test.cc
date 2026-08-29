@@ -192,6 +192,10 @@ TEST(RvvOpsTest, Int8MultiplyWideningHandlesTail) {
   for (size_t i = 0; i < kTestSize; ++i) {
     EXPECT_EQ(output[i], -11 * (static_cast<int32_t>(rhs[i]) + 3));
   }
+  rvv::WidenInt8ToInt32(kTestSize, lhs.data(), -17, output.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(output[i], static_cast<int32_t>(lhs[i]) - 17);
+  }
 }
 
 TEST(RvvOpsTest, QuantizedRowSumsHandleTailAndStride) {

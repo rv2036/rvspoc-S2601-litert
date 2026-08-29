@@ -194,6 +194,20 @@ inline void MultiplyInt8ToInt32(size_t size, const int8_t* input1,
   }
 }
 
+inline void WidenInt8ToInt32(size_t size, const int8_t* input,
+                             int32_t offset, int32_t* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    vint32m1_t value = __riscv_vsext_vf4_i32m1(
+        __riscv_vle8_v_i8mf4(input, vl), vl);
+    value = __riscv_vadd_vx_i32m1(value, offset, vl);
+    __riscv_vse32_v_i32m1(output, value, vl);
+    input += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
 inline void MultiplyScalarInt8ToInt32(size_t size, int32_t input1,
                                       const int8_t* input2,
                                       int32_t input2_offset,
