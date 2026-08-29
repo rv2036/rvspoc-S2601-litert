@@ -48,6 +48,7 @@ limitations under the License.
 #define __riscv_vfmax_vf_f32m1 vfmax_vf_f32m1
 #define __riscv_vfmin_vf_f32m1 vfmin_vf_f32m1
 #define __riscv_vfmacc_vv_f32m1 vfmacc_vv_f32m1
+#define __riscv_vfmacc_vf_f32m1 vfmacc_vf_f32m1
 #define __riscv_vfmul_vf_f32m1 vfmul_vf_f32m1
 #define __riscv_vfmul_vv_f32m1 vfmul_vv_f32m1
 #define __riscv_vmerge_vvm_f32m1(op1, op2, mask, vl) \
@@ -183,6 +184,58 @@ inline void MulAddFloat(size_t size, const float* input1, const float* input2,
     input1 += vl;
     input2 += vl;
     accumulator += vl;
+    size -= vl;
+  }
+}
+
+inline void MulAddScalarFloat(size_t size, const float* input, float scalar,
+                              float* accumulator) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    const vfloat32m1_t value = __riscv_vle32_v_f32m1(input, vl);
+    vfloat32m1_t acc = __riscv_vle32_v_f32m1(accumulator, vl);
+    acc = __riscv_vfmacc_vf_f32m1(acc, scalar, value, vl);
+    __riscv_vse32_v_f32m1(accumulator, acc, vl);
+    input += vl;
+    accumulator += vl;
+    size -= vl;
+  }
+}
+
+inline void ResizeBilinear2x2Float(size_t size, const float* top_left,
+                                   const float* top_right,
+                                   const float* bottom_left,
+                                   const float* bottom_right,
+                                   float* output_top_left,
+                                   float* output_top_right,
+                                   float* output_bottom_left,
+                                   float* output_bottom_right) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    const vfloat32m1_t tl = __riscv_vle32_v_f32m1(top_left, vl);
+    const vfloat32m1_t tr_input = __riscv_vle32_v_f32m1(top_right, vl);
+    const vfloat32m1_t bl_input = __riscv_vle32_v_f32m1(bottom_left, vl);
+    const vfloat32m1_t br_input = __riscv_vle32_v_f32m1(bottom_right, vl);
+    const vfloat32m1_t tr = __riscv_vfmul_vf_f32m1(
+        __riscv_vfadd_vv_f32m1(tl, tr_input, vl), 0.5f, vl);
+    const vfloat32m1_t bl = __riscv_vfmul_vf_f32m1(
+        __riscv_vfadd_vv_f32m1(tl, bl_input, vl), 0.5f, vl);
+    const vfloat32m1_t right_average = __riscv_vfmul_vf_f32m1(
+        __riscv_vfadd_vv_f32m1(tr_input, br_input, vl), 0.5f, vl);
+    const vfloat32m1_t br = __riscv_vfmul_vf_f32m1(
+        __riscv_vfadd_vv_f32m1(bl, right_average, vl), 0.5f, vl);
+    __riscv_vse32_v_f32m1(output_top_left, tl, vl);
+    __riscv_vse32_v_f32m1(output_top_right, tr, vl);
+    __riscv_vse32_v_f32m1(output_bottom_left, bl, vl);
+    __riscv_vse32_v_f32m1(output_bottom_right, br, vl);
+    top_left += vl;
+    top_right += vl;
+    bottom_left += vl;
+    bottom_right += vl;
+    output_top_left += vl;
+    output_top_right += vl;
+    output_bottom_left += vl;
+    output_bottom_right += vl;
     size -= vl;
   }
 }
@@ -514,6 +567,7 @@ inline void DequantizeInt16(size_t size, const int16_t* input,
 #undef __riscv_vfmax_vf_f32m1
 #undef __riscv_vfmin_vf_f32m1
 #undef __riscv_vfmacc_vv_f32m1
+#undef __riscv_vfmacc_vf_f32m1
 #undef __riscv_vfmul_vf_f32m1
 #undef __riscv_vfmul_vv_f32m1
 #undef __riscv_vmerge_vvm_f32m1

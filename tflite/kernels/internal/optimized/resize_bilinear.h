@@ -28,6 +28,7 @@ limitations under the License.
 #include "tflite/core/c/common.h"
 #include "tflite/kernels/internal/common.h"
 #include "tflite/kernels/internal/compatibility.h"
+#include "tflite/kernels/internal/optimized/rvv_ops.h"
 #include "tflite/kernels/internal/quantization_util.h"
 #include "tflite/kernels/internal/reference/reference_ops.h"
 #include "tflite/kernels/internal/tensor.h"
@@ -1226,7 +1227,12 @@ inline void ResizeBilinear888Uint8(int32_t batches, int32_t input_height,
 
 }  // namespace resize_bilinear
 
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+inline void ResizeBilinearKernel(const float* input_ptr, int32_t depth,
+                                 float scale, float* output_ptr) {
+  rvv::MulAddScalarFloat(depth, input_ptr, scale, output_ptr);
+}
+#elif defined(USE_NEON)
 inline void ResizeBilinearKernel(const float* input_ptr, int32_t depth,
                                  float scale, float* output_ptr) {
   int ic = 0;
@@ -1321,7 +1327,7 @@ inline void ResizeBilinearKernel(const float* input_ptr, int32 depth,
     input_ptr++;
   }
 }
-#endif
+#endif  // __riscv_vector / USE_NEON
 
 inline void ResizeBilinearKernel2x2(int32_t x0, int32_t x1, int32_t y0,
                                     int32_t y1, int32_t x, int32_t y,
@@ -1340,7 +1346,20 @@ inline void ResizeBilinearKernel2x2(int32_t x0, int32_t x1, int32_t y0,
   const int32_t output_x_offset = depth;
   const int32_t output_y_offset = depth * output_width;
 
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  const float* top_left =
+      &input_data[Offset(input_shape, batch, y0, x0, 0)];
+  const float* top_right = top_left + input_x_offset;
+  const float* bottom_left = top_left + input_y_offset;
+  const float* bottom_right = bottom_left + input_x_offset;
+  float* output_top_left =
+      &output_data[Offset(output_shape, batch, y, x, 0)];
+  rvv::ResizeBilinear2x2Float(
+      depth, top_left, top_right, bottom_left, bottom_right, output_top_left,
+      output_top_left + output_x_offset,
+      output_top_left + output_y_offset,
+      output_top_left + output_x_offset + output_y_offset);
+#elif defined(USE_NEON)
   TFLITE_DCHECK(x1 >= x0);
   TFLITE_DCHECK(y1 >= y0);
 
@@ -1487,7 +1506,7 @@ inline void ResizeBilinearKernel2x2(int32_t x0, int32_t x1, int32_t y0,
     output_data[output_offset + output_x_offset + output_y_offset] =
         (output + ((x1y0 + x1y1) / 2)) / 2;
   }
-#endif
+#endif  // __riscv_vector / USE_NEON
 }
 
 inline void ResizeBilinear2x2(int32_t batches, int32_t input_height,

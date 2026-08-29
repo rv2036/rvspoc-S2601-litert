@@ -281,6 +281,14 @@ TEST(RvvOpsTest, DepthwisePrimitivesHandleTail) {
     EXPECT_FLOAT_EQ(accumulator[i], initial[i] + input[i] * filter[i]);
   }
 
+  const auto after_elementwise = accumulator;
+  rvv::MulAddScalarFloat(kTestSize, input.data(), 0.375f,
+                         accumulator.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_FLOAT_EQ(accumulator[i],
+                    after_elementwise[i] + input[i] * 0.375f);
+  }
+
   std::array<float, kTestSize> output;
   rvv::ClampFloat(kTestSize, accumulator.data(), -1.0f, 1.0f,
                   output.data());
@@ -290,6 +298,37 @@ TEST(RvvOpsTest, DepthwisePrimitivesHandleTail) {
 
   rvv::CopyFloat(kTestSize, input.data(), output.data());
   EXPECT_EQ(output, input);
+}
+
+TEST(RvvOpsTest, ResizeBilinear2x2HandlesTail) {
+  std::array<float, kTestSize> top_left;
+  std::array<float, kTestSize> top_right;
+  std::array<float, kTestSize> bottom_left;
+  std::array<float, kTestSize> bottom_right;
+  std::array<float, kTestSize> output_tl;
+  std::array<float, kTestSize> output_tr;
+  std::array<float, kTestSize> output_bl;
+  std::array<float, kTestSize> output_br;
+  for (size_t i = 0; i < kTestSize; ++i) {
+    top_left[i] = static_cast<float>(i) * 0.25f;
+    top_right[i] = top_left[i] + 1.0f;
+    bottom_left[i] = top_left[i] + 2.0f;
+    bottom_right[i] = top_left[i] + 4.0f;
+  }
+  rvv::ResizeBilinear2x2Float(
+      kTestSize, top_left.data(), top_right.data(), bottom_left.data(),
+      bottom_right.data(), output_tl.data(), output_tr.data(), output_bl.data(),
+      output_br.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    const float tr = (top_left[i] + top_right[i]) * 0.5f;
+    const float bl = (top_left[i] + bottom_left[i]) * 0.5f;
+    const float br =
+        (bl + (top_right[i] + bottom_right[i]) * 0.5f) * 0.5f;
+    EXPECT_FLOAT_EQ(output_tl[i], top_left[i]);
+    EXPECT_FLOAT_EQ(output_tr[i], tr);
+    EXPECT_FLOAT_EQ(output_bl[i], bl);
+    EXPECT_FLOAT_EQ(output_br[i], br);
+  }
 }
 
 #else
