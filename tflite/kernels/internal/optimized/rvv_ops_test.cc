@@ -384,6 +384,34 @@ TEST(RvvOpsTest, LookupTableHandlesTailAndFullIndexRange) {
   }
 }
 
+TEST(RvvOpsTest, AffineQuantizeHandlesTailAndSaturation) {
+  std::array<float, kTestSize> input;
+  std::array<int8_t, kTestSize> output_i8;
+  std::array<uint8_t, kTestSize> output_u8;
+  std::array<int16_t, kTestSize> output_i16;
+  for (size_t i = 0; i < kTestSize; ++i) {
+    input[i] = static_cast<float>(static_cast<int>(i) - 18) * 3.25f;
+  }
+
+  rvv::AffineQuantizeInt8(kTestSize, input.data(), 0.25f, -3,
+                          output_i8.data());
+  rvv::AffineQuantizeUint8(kTestSize, input.data(), 0.5f, 127,
+                           output_u8.data());
+  rvv::AffineQuantizeInt16(kTestSize, input.data(), 0.015625f, 11,
+                           output_i16.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(output_i8[i], Clamp<int32_t>(
+                                std::nearbyint(input[i] / 0.25f) - 3, -128,
+                                127));
+    EXPECT_EQ(output_u8[i], Clamp<int32_t>(
+                                 std::nearbyint(input[i] / 0.5f) + 127, 0,
+                                 255));
+    EXPECT_EQ(output_i16[i],
+              Clamp<int32_t>(std::nearbyint(input[i] / 0.015625f) + 11,
+                             -32768, 32767));
+  }
+}
+
 TEST(RvvOpsTest, ResizeBilinear2x2HandlesTail) {
   std::array<float, kTestSize> top_left;
   std::array<float, kTestSize> top_right;

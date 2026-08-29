@@ -6563,7 +6563,11 @@ inline void AffineQuantize(const tflite::QuantizationParams& op_params,
   static constexpr int32_t max_val = std::numeric_limits<int8_t>::max();
 
   int i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::AffineQuantizeInt8(flat_size, input_data, static_cast<float>(scale),
+                          zero_point, output_data);
+  return;
+#elif defined(USE_NEON)
   const float32x4_t reverse_scale_dup = vdupq_n_f32(1.0f / scale);
   const int32x4_t zero_point_dup = vdupq_n_s32(zero_point);
   const int32x4_t min_val_dup = vdupq_n_s32(min_val);
@@ -6595,7 +6599,7 @@ inline void AffineQuantize(const tflite::QuantizationParams& op_params,
     const int8x8_t combined_val_narrowed = vmovn_s16(combined_val);
     vst1_s8(output_data + i, combined_val_narrowed);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
 
   for (; i < flat_size; ++i) {
     const float val = input_data[i];
@@ -6620,7 +6624,11 @@ inline void AffineQuantize(const tflite::QuantizationParams& op_params,
   static constexpr int32_t max_val = std::numeric_limits<uint8_t>::max();
 
   int i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::AffineQuantizeUint8(flat_size, input_data, static_cast<float>(scale),
+                           zero_point, output_data);
+  return;
+#elif defined(USE_NEON)
   const float32x4_t reverse_scale_dup = vdupq_n_f32(1.0f / scale);
   const int32x4_t zero_point_dup = vdupq_n_s32(zero_point);
   const int32x4_t min_val_dup = vdupq_n_s32(min_val);
@@ -6653,7 +6661,7 @@ inline void AffineQuantize(const tflite::QuantizationParams& op_params,
     const uint8x8_t combined_val_narrowed = vmovn_u16(combined_val);
     vst1_u8(output_data + i, combined_val_narrowed);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
 
   for (; i < flat_size; ++i) {
     const float val = input_data[i];
@@ -6678,7 +6686,11 @@ inline void AffineQuantize(const tflite::QuantizationParams& op_params,
   static constexpr int32_t max_val = std::numeric_limits<int16_t>::max();
 
   int i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::AffineQuantizeInt16(flat_size, input_data, static_cast<float>(scale),
+                           zero_point, output_data);
+  return;
+#elif defined(USE_NEON)
   const float32x4_t reverse_scale_dup = vdupq_n_f32(1.0f / scale);
   const int32x4_t zero_point_dup = vdupq_n_s32(zero_point);
   const int32x4_t min_val_dup = vdupq_n_s32(min_val);
@@ -6709,7 +6721,7 @@ inline void AffineQuantize(const tflite::QuantizationParams& op_params,
     vst1_s16(output_data + i, narrowed_val_0);
     vst1_s16(output_data + i + 4, narrowed_val_1);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
 
   for (; i < flat_size; ++i) {
     const float val = input_data[i];
