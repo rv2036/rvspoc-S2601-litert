@@ -30,6 +30,7 @@ limitations under the License.
 #include "tflite/kernels/internal/optimized/integer_ops/depthwise_conv_3x3_filter.h"
 #include "tflite/kernels/internal/optimized/neon_check.h"
 #include "tflite/kernels/internal/optimized/optimized_ops.h"
+#include "tflite/kernels/internal/optimized/rvv_ops.h"
 #include "tflite/kernels/internal/reference/depthwiseconv_uint8.h"
 #include "tflite/kernels/internal/types.h"
 
@@ -1418,6 +1419,28 @@ struct QuantizedDepthwiseConvKernel<false, 12, 1> {
 };
 #endif
 
+#if defined(__riscv_vector)
+
+// MobileNet depthwise convolutions normally map one output channel to each
+// input channel. This specialization vectorizes that contiguous channel axis.
+template <>
+struct QuantizedDepthwiseConvKernel<true, 0, 1> {
+  static void Run(int num_output_pixels, int input_depth, int depth_multiplier,
+                  const int8_t* input_ptr, int16_t input_offset,
+                  int input_ptr_increment, const int8_t* filter_ptr,
+                  int32_t* acc_buffer_ptr) {
+    TFLITE_DCHECK_EQ(depth_multiplier, 1);
+    for (int outp = 0; outp < num_output_pixels; ++outp) {
+      optimized_ops::rvv::MulAddInt8WithOffset(
+          input_depth, input_ptr, input_offset, filter_ptr, acc_buffer_ptr);
+      input_ptr += input_ptr_increment;
+      acc_buffer_ptr += input_depth;
+    }
+  }
+};
+
+#endif  // defined(__riscv_vector)
+
 // Accumulates the effect of one row of the filter, on a segment of one row
 // of the output, accessing the corresponding one row of the input.
 template <bool kAllowStrided, int kFixedInputDepth, int kFixedDepthMultiplier>
@@ -1670,7 +1693,9 @@ inline void DepthwiseConvGeneral(
                                        FIXED_DEPTH_MULTIPLIER>;           \
   }
 
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  TFMINI_USE_DEPTHWISECONV_KERNEL(true, 0, 1)
+#elif defined(USE_NEON)
   // We go over our list of kernels by decreasing order of preference
   // for the cases where multiple kernels could apply.
 
@@ -1706,7 +1731,7 @@ inline void DepthwiseConvGeneral(
   TFMINI_USE_DEPTHWISECONV_KERNEL(true, 0, 1)
   TFMINI_USE_DEPTHWISECONV_KERNEL(true, 0, 2)
   TFMINI_USE_DEPTHWISECONV_KERNEL(true, 0, 3)
-#endif  // USE_NEON
+#endif  // __riscv_vector / USE_NEON
 
   // No matching fast kernel found, use slow fallback.
   if (!row_accum_func) {

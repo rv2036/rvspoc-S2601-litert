@@ -325,6 +325,26 @@ TEST(RvvOpsTest, DepthwisePrimitivesHandleTail) {
   EXPECT_EQ(output, input);
 }
 
+TEST(RvvOpsTest, QuantizedDepthwisePrimitiveHandlesTail) {
+  std::array<int8_t, kTestSize> input;
+  std::array<int8_t, kTestSize> filter;
+  std::array<int32_t, kTestSize> accumulator;
+  for (size_t i = 0; i < kTestSize; ++i) {
+    input[i] = static_cast<int8_t>(static_cast<int>(i % 23) - 11);
+    filter[i] = static_cast<int8_t>(static_cast<int>(i % 13) - 6);
+    accumulator[i] = static_cast<int32_t>(i) * 17 - 101;
+  }
+  const auto initial = accumulator;
+
+  rvv::MulAddInt8WithOffset(kTestSize, input.data(), -9, filter.data(),
+                            accumulator.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(accumulator[i],
+              initial[i] + (static_cast<int32_t>(input[i]) - 9) *
+                               static_cast<int32_t>(filter[i]));
+  }
+}
+
 TEST(RvvOpsTest, ResizeBilinear2x2HandlesTail) {
   std::array<float, kTestSize> top_left;
   std::array<float, kTestSize> top_right;

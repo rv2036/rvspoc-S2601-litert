@@ -63,6 +63,7 @@ limitations under the License.
 #define __riscv_vmin_vx_i32m1 vmin_vx_i32m1
 #define __riscv_vmul_vv_i32m1 vmul_vv_i32m1
 #define __riscv_vmul_vx_i32m1 vmul_vx_i32m1
+#define __riscv_vmacc_vv_i32m1 vmacc_vv_i32m1
 #define __riscv_vmv_v_x_i32m1 vmv_v_x_i32m1
 #define __riscv_vreinterpret_v_u32m1_i32m1 vreinterpret_v_u32m1_i32m1
 #define __riscv_vsext_vf2_i32m1 vsext_vf2_i32m1
@@ -190,6 +191,26 @@ inline void MultiplyInt8ToInt32(size_t size, const int8_t* input1,
     input1 += vl;
     input2 += vl;
     output += vl;
+    size -= vl;
+  }
+}
+
+inline void MulAddInt8WithOffset(size_t size, const int8_t* input,
+                                 int32_t input_offset, const int8_t* filter,
+                                 int32_t* accumulator) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    vint32m1_t input_value = __riscv_vsext_vf4_i32m1(
+        __riscv_vle8_v_i8mf4(input, vl), vl);
+    const vint32m1_t filter_value = __riscv_vsext_vf4_i32m1(
+        __riscv_vle8_v_i8mf4(filter, vl), vl);
+    input_value = __riscv_vadd_vx_i32m1(input_value, input_offset, vl);
+    vint32m1_t acc = __riscv_vle32_v_i32m1(accumulator, vl);
+    acc = __riscv_vmacc_vv_i32m1(acc, input_value, filter_value, vl);
+    __riscv_vse32_v_i32m1(accumulator, acc, vl);
+    input += vl;
+    filter += vl;
+    accumulator += vl;
     size -= vl;
   }
 }
@@ -634,6 +655,7 @@ inline void DequantizeInt16(size_t size, const int16_t* input,
 #undef __riscv_vmin_vx_i32m1
 #undef __riscv_vmul_vv_i32m1
 #undef __riscv_vmul_vx_i32m1
+#undef __riscv_vmacc_vv_i32m1
 #undef __riscv_vmv_v_x_i32m1
 #undef __riscv_vreinterpret_v_u32m1_i32m1
 #undef __riscv_vsext_vf2_i32m1
