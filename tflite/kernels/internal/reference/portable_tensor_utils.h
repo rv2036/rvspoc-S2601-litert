@@ -17,6 +17,10 @@ limitations under the License.
 
 #include "tflite/kernels/internal/reference/portable_tensor_utils_impl.h"
 
+#if defined(__riscv_vector)
+#include "tflite/kernels/internal/optimized/rvv_ops.h"
+#endif
+
 #if defined(_MSC_VER)
 #define __restrict__ __restrict
 #endif
@@ -58,8 +62,17 @@ void AsymmetricQuantizeFloats(const float* values, const int size,
 void MatrixBatchVectorMultiplyAccumulate(const float* matrix, int m_rows,
                                          int m_cols, const float* vector,
                                          int n_batch, float* result) {
+#if defined(__riscv_vector)
+  for (int batch = 0; batch < n_batch; ++batch) {
+    for (int row = 0; row < m_rows; ++row) {
+      result[batch * m_rows + row] += optimized_ops::rvv::DotProductFloat(
+          m_cols, matrix + row * m_cols, vector + batch * m_cols);
+    }
+  }
+#else
   PortableMatrixBatchVectorMultiplyAccumulate(matrix, m_rows, m_cols, vector,
                                               n_batch, result);
+#endif
 }
 
 void MatrixBatchVectorMultiplyAccumulate(const int8_t* __restrict__ matrix,
@@ -68,8 +81,18 @@ void MatrixBatchVectorMultiplyAccumulate(const int8_t* __restrict__ matrix,
                                          const float* scaling_factors,
                                          int n_batch,
                                          float* __restrict__ result) {
+#if defined(__riscv_vector)
+  for (int batch = 0; batch < n_batch; ++batch) {
+    for (int row = 0; row < m_rows; ++row) {
+      const int32_t dot_product = optimized_ops::rvv::DotProductInt8(
+          m_cols, matrix + row * m_cols, vector + batch * m_cols);
+      result[batch * m_rows + row] += dot_product * scaling_factors[batch];
+    }
+  }
+#else
   PortableMatrixBatchVectorMultiplyAccumulate(matrix, m_rows, m_cols, vector,
                                               scaling_factors, n_batch, result);
+#endif
 }
 
 void MatrixBatchVectorMultiplyAccumulate(
@@ -161,7 +184,14 @@ void MatrixBatchVectorMultiplyAccumulate(
 void MatrixScalarMultiplyAccumulate(const int8_t* matrix, int32_t scalar,
                                     int32_t n_row, int32_t n_col,
                                     int32_t* output) {
+#if defined(__riscv_vector)
+  for (int row = 0; row < n_row; ++row) {
+    output[row] += optimized_ops::rvv::SumInt8(n_col, matrix + row * n_col) *
+                   scalar;
+  }
+#else
   PortableMatrixScalarMultiplyAccumulate(matrix, scalar, n_row, n_col, output);
+#endif
 }
 
 void MatrixBatchVectorMultiply(const int8_t* input, int32_t input_zeropoint,
@@ -242,22 +272,40 @@ void CwiseMul(const int16_t* input_1, const int16_t* input_2,
 
 void CwiseAdd(const int16_t* input_1, const int16_t* input_2, int n_batch,
               int n_input, int16_t* output) {
+#if defined(__riscv_vector)
+  optimized_ops::rvv::AddSaturatingInt16(
+      static_cast<size_t>(n_batch) * n_input, input_1, input_2, output);
+#else
   PortableCwiseAdd(input_1, input_2, n_batch, n_input, output);
+#endif
 }
 
 void CwiseClipping(float* vector, const int v_size,
                    const float clipping_value) {
+#if defined(__riscv_vector)
+  optimized_ops::rvv::ClampFloatInPlace(v_size, clipping_value, vector);
+#else
   PortableCwiseClipping(vector, v_size, clipping_value);
+#endif
 }
 
 void CwiseClipping(int16_t* vector, const int v_size,
                    const int16_t clipping_value) {
+#if defined(__riscv_vector)
+  optimized_ops::rvv::ClampInt16InPlace(v_size, clipping_value, vector);
+#else
   PortableCwiseClipping(vector, v_size, clipping_value);
+#endif
 }
 
 void CwiseClipping(int8_t* vector, const int v_size,
                    const int8_t clipping_value) {
+#if defined(__riscv_vector)
+  optimized_ops::rvv::ClampInt8(v_size, vector, -clipping_value,
+                                clipping_value, vector);
+#else
   PortableCwiseClipping(vector, v_size, clipping_value);
+#endif
 }
 
 void VectorBatchVectorCwiseProductAccumulate(const int16_t* vector, int v_size,
@@ -270,7 +318,11 @@ void VectorBatchVectorCwiseProductAccumulate(const int16_t* vector, int v_size,
 
 float VectorVectorDotProduct(const float* vector1, const float* vector2,
                              int v_size) {
+#if defined(__riscv_vector)
+  return optimized_ops::rvv::DotProductFloat(v_size, vector1, vector2);
+#else
   return PortableVectorVectorDotProduct(vector1, vector2, v_size);
+#endif
 }
 
 void BatchVectorBatchVectorDotProduct(const int16_t* vector1,
@@ -281,7 +333,11 @@ void BatchVectorBatchVectorDotProduct(const int16_t* vector1,
 }
 
 void Sub1Vector(const float* vector, int v_size, float* result) {
+#if defined(__riscv_vector)
+  optimized_ops::rvv::SubFromOneFloat(v_size, vector, result);
+#else
   PortableSub1Vector(vector, v_size, result);
+#endif
 }
 
 void Sub1Vector(const int16_t* vector, int v_size, int16_t* result) {
@@ -291,13 +347,24 @@ void Sub1Vector(const int16_t* vector, int v_size, int16_t* result) {
 // Multiply all elements of vector with a scalar.
 void VectorScalarMultiply(const int8_t* vector, int v_size, float scale,
                           float* result) {
+#if defined(__riscv_vector)
+  optimized_ops::rvv::ScaleInt8ToFloat(v_size, vector, scale, result);
+#else
   PortableVectorScalarMultiply(vector, v_size, scale, result);
+#endif
 }
 
 void ReductionSumVector(const float* input_vector, float* output_vector,
                         int output_size, int reduction_size) {
+#if defined(__riscv_vector)
+  for (int output = 0; output < output_size; ++output) {
+    output_vector[output] = optimized_ops::rvv::SumFloat(
+        reduction_size, input_vector + output * reduction_size);
+  }
+#else
   PortableReductionSumVector(input_vector, output_vector, output_size,
                              reduction_size);
+#endif
 }
 
 void ReductionSumVector(const int32_t* input_vector, int32_t* output_vector,
@@ -308,8 +375,15 @@ void ReductionSumVector(const int32_t* input_vector, int32_t* output_vector,
 
 void ReductionSumVector(const int8_t* input_vector, int32_t* output_vector,
                         int output_size, int reduction_size) {
+#if defined(__riscv_vector)
+  for (int output = 0; output < output_size; ++output) {
+    output_vector[output] = optimized_ops::rvv::SumInt8(
+        reduction_size, input_vector + output * reduction_size);
+  }
+#else
   PortableReductionSumVector(input_vector, output_vector, output_size,
                              reduction_size);
+#endif
 }
 
 void MeanStddevNormalization(const float* input_vector, float* output_vector,

@@ -463,6 +463,58 @@ TEST(RvvOpsTest, ResizeBilinear2x2HandlesTail) {
   }
 }
 
+TEST(RvvOpsTest, TensorUtilityKernelsHandleTail) {
+  std::array<float, kTestSize> lhs;
+  std::array<float, kTestSize> rhs;
+  std::array<float, kTestSize> output;
+  std::array<int8_t, kTestSize> input_i8;
+  std::array<int8_t, kTestSize> weights_i8;
+  std::array<int16_t, kTestSize> lhs_i16;
+  std::array<int16_t, kTestSize> rhs_i16;
+  std::array<int16_t, kTestSize> output_i16;
+  float dot = 0.0f;
+  int32_t dot_i8 = 0;
+  int32_t sum_i8 = 0;
+  for (size_t i = 0; i < kTestSize; ++i) {
+    lhs[i] = static_cast<float>(static_cast<int>(i) - 18) * 0.125f;
+    rhs[i] = static_cast<float>(static_cast<int>(i % 11) - 5) * 0.25f;
+    input_i8[i] = static_cast<int8_t>(static_cast<int>(i % 29) - 14);
+    weights_i8[i] = static_cast<int8_t>(static_cast<int>(i % 13) - 6);
+    lhs_i16[i] = i % 3 == 0 ? 32000 : static_cast<int16_t>(i * 100 - 1800);
+    rhs_i16[i] = i % 3 == 0 ? 1000 : static_cast<int16_t>(900 - i * 50);
+    dot += lhs[i] * rhs[i];
+    dot_i8 += static_cast<int32_t>(input_i8[i]) * weights_i8[i];
+    sum_i8 += input_i8[i];
+  }
+
+  EXPECT_NEAR(rvv::DotProductFloat(kTestSize, lhs.data(), rhs.data()), dot,
+              1e-5f);
+  EXPECT_EQ(rvv::DotProductInt8(kTestSize, input_i8.data(), weights_i8.data()),
+            dot_i8);
+  EXPECT_EQ(rvv::SumInt8(kTestSize, input_i8.data()), sum_i8);
+
+  rvv::SubFromOneFloat(kTestSize, lhs.data(), output.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_FLOAT_EQ(output[i], 1.0f - lhs[i]);
+  }
+  rvv::ScaleInt8ToFloat(kTestSize, input_i8.data(), 0.25f, output.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_FLOAT_EQ(output[i], input_i8[i] * 0.25f);
+  }
+
+  rvv::AddSaturatingInt16(kTestSize, lhs_i16.data(), rhs_i16.data(),
+                          output_i16.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    const int32_t sum = static_cast<int32_t>(lhs_i16[i]) + rhs_i16[i];
+    EXPECT_EQ(output_i16[i], std::min(32767, std::max(-32768, sum)));
+  }
+  rvv::ClampInt16InPlace(kTestSize, 1200, output_i16.data());
+  for (int16_t value : output_i16) {
+    EXPECT_LE(value, 1200);
+    EXPECT_GE(value, -1200);
+  }
+}
+
 #else
 
 TEST(RvvOpsTest, RequiresRvvTarget) { GTEST_SKIP(); }

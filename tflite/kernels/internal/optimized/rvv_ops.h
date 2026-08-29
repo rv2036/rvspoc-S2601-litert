@@ -27,6 +27,7 @@ limitations under the License.
 #if defined(__clang__) && __clang_major__ < 17
 #define __riscv_vsetvl_e32m1 vsetvl_e32m1
 #define __riscv_vsetvl_e8m1 vsetvl_e8m1
+#define __riscv_vsetvl_e16mf2 vsetvl_e16mf2
 #define __riscv_vle8_v_i8mf4 vle8_v_i8mf4
 #define __riscv_vle8_v_i8m1 vle8_v_i8m1
 #define __riscv_vle8_v_u8mf4 vle8_v_u8mf4
@@ -45,6 +46,7 @@ limitations under the License.
 #define __riscv_vse32_v_u32m1 vse32_v_u32m1
 #define __riscv_vfadd_vf_f32m1 vfadd_vf_f32m1
 #define __riscv_vfadd_vv_f32m1 vfadd_vv_f32m1
+#define __riscv_vfrsub_vf_f32m1 vfrsub_vf_f32m1
 #define __riscv_vadd_vv_i32m1 vadd_vv_i32m1
 #define __riscv_vadd_vv_u32m1 vadd_vv_u32m1
 #define __riscv_vadd_vx_i32m1 vadd_vx_i32m1
@@ -62,6 +64,8 @@ limitations under the License.
   vfredmax_vs_f32m1_f32m1(seed, values, seed, vl)
 #define __riscv_vfredmin_vs_f32m1_f32m1(values, seed, vl) \
   vfredmin_vs_f32m1_f32m1(seed, values, seed, vl)
+#define __riscv_vfredosum_vs_f32m1_f32m1(values, seed, vl) \
+  vfredosum_vs_f32m1_f32m1(seed, values, seed, vl)
 #define __riscv_vmerge_vvm_f32m1(op1, op2, mask, vl) \
   vmerge_vvm_f32m1(mask, op1, op2, vl)
 #define __riscv_vmfge_vf_f32m1_b32 vmfge_vf_f32m1_b32
@@ -76,6 +80,7 @@ limitations under the License.
 #define __riscv_vmacc_vv_i32m1 vmacc_vv_i32m1
 #define __riscv_vmv_v_x_i32m1 vmv_v_x_i32m1
 #define __riscv_vmv_v_x_i8m1 vmv_v_x_i8m1
+#define __riscv_vmv_x_s_i32m1_i32 vmv_x_s_i32m1_i32
 #define __riscv_vmv_x_s_i8m1_i8 vmv_x_s_i8m1_i8
 #define __riscv_vmv_v_x_u8m1 vmv_v_x_u8m1
 #define __riscv_vmv_x_s_u8m1_u8 vmv_x_s_u8m1_u8
@@ -83,6 +88,8 @@ limitations under the License.
   vredmax_vs_i8m1_i8m1(seed, values, seed, vl)
 #define __riscv_vredmaxu_vs_u8m1_u8m1(values, seed, vl) \
   vredmaxu_vs_u8m1_u8m1(seed, values, seed, vl)
+#define __riscv_vredsum_vs_i32m1_i32m1(values, seed, vl) \
+  vredsum_vs_i32m1_i32m1(seed, values, seed, vl)
 #define __riscv_vreinterpret_v_u32m1_i32m1 vreinterpret_v_u32m1_i32m1
 #define __riscv_vsext_vf2_i32m1 vsext_vf2_i32m1
 #define __riscv_vsext_vf4_i32m1 vsext_vf4_i32m1
@@ -93,6 +100,9 @@ limitations under the License.
 #define __riscv_vmaxu_vx_u8m1 vmaxu_vx_u8m1
 #define __riscv_vminu_vx_u8m1 vminu_vx_u8m1
 #define __riscv_vzext_vf4_u32m1 vzext_vf4_u32m1
+#define __riscv_vsadd_vv_i16mf2 vsadd_vv_i16mf2
+#define __riscv_vmax_vx_i16mf2 vmax_vx_i16mf2
+#define __riscv_vmin_vx_i16mf2 vmin_vx_i16mf2
 #endif
 
 namespace tflite {
@@ -618,6 +628,137 @@ inline void ClampInt8(size_t size, const int8_t* input,
   }
 }
 
+inline float DotProductFloat(size_t size, const float* input1,
+                             const float* input2) {
+  float sum = 0.0f;
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    const vfloat32m1_t lhs = __riscv_vle32_v_f32m1(input1, vl);
+    const vfloat32m1_t rhs = __riscv_vle32_v_f32m1(input2, vl);
+    const vfloat32m1_t product = __riscv_vfmul_vv_f32m1(lhs, rhs, vl);
+    const vfloat32m1_t seed = __riscv_vfmv_v_f_f32m1(sum, vl);
+    sum = __riscv_vfmv_f_s_f32m1_f32(
+        __riscv_vfredosum_vs_f32m1_f32m1(product, seed, vl));
+    input1 += vl;
+    input2 += vl;
+    size -= vl;
+  }
+  return sum;
+}
+
+inline float SumFloat(size_t size, const float* input) {
+  float sum = 0.0f;
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    const vfloat32m1_t values = __riscv_vle32_v_f32m1(input, vl);
+    const vfloat32m1_t seed = __riscv_vfmv_v_f_f32m1(sum, vl);
+    sum = __riscv_vfmv_f_s_f32m1_f32(
+        __riscv_vfredosum_vs_f32m1_f32m1(values, seed, vl));
+    input += vl;
+    size -= vl;
+  }
+  return sum;
+}
+
+inline int32_t SumInt8(size_t size, const int8_t* input) {
+  int32_t sum = 0;
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    const vint8mf4_t values = __riscv_vle8_v_i8mf4(input, vl);
+    const vint32m1_t wide = __riscv_vsext_vf4_i32m1(values, vl);
+    const vint32m1_t seed = __riscv_vmv_v_x_i32m1(sum, vl);
+    sum = __riscv_vmv_x_s_i32m1_i32(
+        __riscv_vredsum_vs_i32m1_i32m1(wide, seed, vl));
+    input += vl;
+    size -= vl;
+  }
+  return sum;
+}
+
+inline int32_t DotProductInt8(size_t size, const int8_t* input1,
+                              const int8_t* input2) {
+  int32_t sum = 0;
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    const vint32m1_t lhs = __riscv_vsext_vf4_i32m1(
+        __riscv_vle8_v_i8mf4(input1, vl), vl);
+    const vint32m1_t rhs = __riscv_vsext_vf4_i32m1(
+        __riscv_vle8_v_i8mf4(input2, vl), vl);
+    const vint32m1_t product = __riscv_vmul_vv_i32m1(lhs, rhs, vl);
+    const vint32m1_t seed = __riscv_vmv_v_x_i32m1(sum, vl);
+    sum = __riscv_vmv_x_s_i32m1_i32(
+        __riscv_vredsum_vs_i32m1_i32m1(product, seed, vl));
+    input1 += vl;
+    input2 += vl;
+    size -= vl;
+  }
+  return sum;
+}
+
+inline void SubFromOneFloat(size_t size, const float* input, float* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    const vfloat32m1_t value = __riscv_vle32_v_f32m1(input, vl);
+    __riscv_vse32_v_f32m1(
+        output, __riscv_vfrsub_vf_f32m1(value, 1.0f, vl), vl);
+    input += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
+inline void ScaleInt8ToFloat(size_t size, const int8_t* input, float scale,
+                             float* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    const vint8mf4_t value = __riscv_vle8_v_i8mf4(input, vl);
+    const vint32m1_t wide = __riscv_vsext_vf4_i32m1(value, vl);
+    const vfloat32m1_t converted = __riscv_vfcvt_f_x_v_f32m1(wide, vl);
+    __riscv_vse32_v_f32m1(
+        output, __riscv_vfmul_vf_f32m1(converted, scale, vl), vl);
+    input += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
+inline void ClampFloatInPlace(size_t size, float limit, float* data) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    const vfloat32m1_t value = __riscv_vle32_v_f32m1(data, vl);
+    __riscv_vse32_v_f32m1(data, Clamp(value, -limit, limit, vl), vl);
+    data += vl;
+    size -= vl;
+  }
+}
+
+inline void ClampInt16InPlace(size_t size, int16_t limit, int16_t* data) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e16mf2(size);
+    vint16mf2_t value = __riscv_vle16_v_i16mf2(data, vl);
+    value = __riscv_vmax_vx_i16mf2(value, -static_cast<int32_t>(limit), vl);
+    value = __riscv_vmin_vx_i16mf2(value, limit, vl);
+    __riscv_vse16_v_i16mf2(data, value, vl);
+    data += vl;
+    size -= vl;
+  }
+}
+
+inline void AddSaturatingInt16(size_t size, const int16_t* input1,
+                               const int16_t* input2, int16_t* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e16mf2(size);
+    const vint16mf2_t lhs = __riscv_vle16_v_i16mf2(input1, vl);
+    const vint16mf2_t rhs = __riscv_vle16_v_i16mf2(input2, vl);
+    __riscv_vse16_v_i16mf2(output, __riscv_vsadd_vv_i16mf2(lhs, rhs, vl),
+                           vl);
+    input1 += vl;
+    input2 += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
 inline void AccumulateInt8ToInt32(size_t size, const int8_t* input,
                                   int32_t* accumulator) {
   while (size != 0) {
@@ -833,6 +974,7 @@ inline void AffineQuantizeInt16(size_t size, const float* input, float scale,
 #if defined(__clang__) && __clang_major__ < 17
 #undef __riscv_vsetvl_e32m1
 #undef __riscv_vsetvl_e8m1
+#undef __riscv_vsetvl_e16mf2
 #undef __riscv_vle8_v_i8mf4
 #undef __riscv_vle8_v_i8m1
 #undef __riscv_vle8_v_u8mf4
@@ -851,6 +993,7 @@ inline void AffineQuantizeInt16(size_t size, const float* input, float scale,
 #undef __riscv_vse32_v_u32m1
 #undef __riscv_vfadd_vf_f32m1
 #undef __riscv_vfadd_vv_f32m1
+#undef __riscv_vfrsub_vf_f32m1
 #undef __riscv_vadd_vv_i32m1
 #undef __riscv_vadd_vv_u32m1
 #undef __riscv_vadd_vx_i32m1
@@ -866,6 +1009,7 @@ inline void AffineQuantizeInt16(size_t size, const float* input, float scale,
 #undef __riscv_vfmv_v_f_f32m1
 #undef __riscv_vfredmax_vs_f32m1_f32m1
 #undef __riscv_vfredmin_vs_f32m1_f32m1
+#undef __riscv_vfredosum_vs_f32m1_f32m1
 #undef __riscv_vmerge_vvm_f32m1
 #undef __riscv_vmfge_vf_f32m1_b32
 #undef __riscv_vmax_vv_i8m1
@@ -879,11 +1023,13 @@ inline void AffineQuantizeInt16(size_t size, const float* input, float scale,
 #undef __riscv_vmacc_vv_i32m1
 #undef __riscv_vmv_v_x_i32m1
 #undef __riscv_vmv_v_x_i8m1
+#undef __riscv_vmv_x_s_i32m1_i32
 #undef __riscv_vmv_x_s_i8m1_i8
 #undef __riscv_vmv_v_x_u8m1
 #undef __riscv_vmv_x_s_u8m1_u8
 #undef __riscv_vredmax_vs_i8m1_i8m1
 #undef __riscv_vredmaxu_vs_u8m1_u8m1
+#undef __riscv_vredsum_vs_i32m1_i32m1
 #undef __riscv_vreinterpret_v_u32m1_i32m1
 #undef __riscv_vsext_vf2_i32m1
 #undef __riscv_vsext_vf4_i32m1
@@ -894,6 +1040,9 @@ inline void AffineQuantizeInt16(size_t size, const float* input, float scale,
 #undef __riscv_vmaxu_vx_u8m1
 #undef __riscv_vminu_vx_u8m1
 #undef __riscv_vzext_vf4_u32m1
+#undef __riscv_vsadd_vv_i16mf2
+#undef __riscv_vmax_vx_i16mf2
+#undef __riscv_vmin_vx_i16mf2
 #endif
 
 #endif  // defined(__riscv_vector)
