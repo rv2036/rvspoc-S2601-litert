@@ -17,10 +17,12 @@ limitations under the License.
 
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 #include "tflite/kernels/internal/reference/portable_tensor_utils_impl.h"
 
 #if defined(__riscv_vector)
+#include "tflite/kernels/internal/common.h"
 #include "tflite/kernels/internal/optimized/rvv_ops.h"
 #endif
 
@@ -225,16 +227,54 @@ void SparseMatrixBatchVectorMultiplyAccumulate1x4(
     const float* __restrict__ matrix, const int32_t* __restrict__ segments,
     const int32_t* __restrict__ indices, int m_rows, int m_cols,
     const float* __restrict__ vector, int n_batch, float* __restrict__ result) {
+#if defined(__riscv_vector)
+  constexpr int kBlockSize = 4;
+  for (int batch = 0; batch < n_batch; ++batch) {
+    const float* matrix_ptr = matrix;
+    for (int row = 0; row < m_rows; ++row) {
+      float dot_product = 0.0f;
+      for (int i = segments[row]; i < segments[row + 1]; ++i) {
+        const float* vector_block =
+            vector + batch * m_cols + indices[i] * kBlockSize;
+        dot_product += optimized_ops::rvv::DotProductFloat(
+            kBlockSize, matrix_ptr, vector_block);
+        matrix_ptr += kBlockSize;
+      }
+      result[batch * m_rows + row] += dot_product;
+    }
+  }
+#else
   PortableSparseMatrixBatchVectorMultiplyAccumulate1x4(
       matrix, segments, indices, m_rows, m_cols, vector, n_batch, result);
+#endif
 }
 
 void SparseMatrixBatchVectorMultiplyAccumulate(
     const float* __restrict__ matrix, const uint8_t* __restrict__ ledger,
     int m_rows, int m_cols, const float* __restrict__ vector, int n_batch,
     float* __restrict__ result) {
+#if defined(__riscv_vector)
+  constexpr int kBlockSize = 16;
+  for (int batch = 0; batch < n_batch; ++batch) {
+    const float* matrix_ptr = matrix;
+    const uint8_t* ledger_ptr = ledger;
+    for (int row = 0; row < m_rows; ++row) {
+      float dot_product = 0.0f;
+      const int block_count = *ledger_ptr++;
+      for (int block = 0; block < block_count; ++block) {
+        const float* vector_block =
+            vector + batch * m_cols + *ledger_ptr++ * kBlockSize;
+        dot_product += optimized_ops::rvv::DotProductFloat(
+            kBlockSize, matrix_ptr, vector_block);
+        matrix_ptr += kBlockSize;
+      }
+      result[batch * m_rows + row] += dot_product;
+    }
+  }
+#else
   PortableSparseMatrixBatchVectorMultiplyAccumulate(
       matrix, ledger, m_rows, m_cols, vector, n_batch, result);
+#endif
 }
 
 void SparseMatrixBatchVectorMultiplyAccumulate1x16(
@@ -247,11 +287,42 @@ void SparseMatrixBatchVectorMultiplyAccumulate1x16(
     const int32_t output_activation_min, const int32_t output_activation_max,
 
     int8_t* __restrict__ result) {
+#if defined(__riscv_vector)
+  constexpr int kBlockSize = 16;
+  for (int batch = 0; batch < n_batch; ++batch) {
+    const int8_t* matrix_ptr = matrix;
+    for (int row = 0; row < m_rows; ++row) {
+      int32_t dot_product = 0;
+      int32_t row_sum = 0;
+      for (int i = segments[row]; i < segments[row + 1]; ++i) {
+        const int8_t* vector_block =
+            vector + batch * m_cols + indices[i] * kBlockSize;
+        dot_product += optimized_ops::rvv::DotProductInt8(
+            kBlockSize, matrix_ptr, vector_block);
+        row_sum += optimized_ops::rvv::SumInt8(kBlockSize, matrix_ptr);
+        matrix_ptr += kBlockSize;
+      }
+      const int32_t bias = bias_vector != nullptr ? bias_vector[row] : 0;
+      dot_product += bias + input_offset * row_sum;
+      dot_product = MultiplyByQuantizedMultiplier(
+          dot_product,
+          per_channel_scale != nullptr ? per_channel_scale[row]
+                                       : output_multiplier,
+          per_channel_shift != nullptr ? per_channel_shift[row]
+                                       : output_shift);
+      dot_product += output_offset;
+      result[batch * m_rows + row] =
+          static_cast<int8_t>(ActivationFunctionWithMinMax(
+              dot_product, output_activation_min, output_activation_max));
+    }
+  }
+#else
   PortableSparseMatrixBatchVectorMultiplyAccumulate1x16(
       matrix, segments, indices, m_rows, m_cols, vector, bias_vector, n_batch,
       input_offset, output_multiplier, output_shift, per_channel_scale,
       per_channel_shift, output_offset, output_activation_min,
       output_activation_max, result);
+#endif
 }
 
 void SparseMatrixBatchVectorMultiplyAccumulate(
@@ -259,9 +330,33 @@ void SparseMatrixBatchVectorMultiplyAccumulate(
     const int m_cols, const int8_t* __restrict__ vectors,
     const float* scaling_factors, int n_batch, float* __restrict__ result,
     const float* per_channel_scale) {
+#if defined(__riscv_vector)
+  constexpr int kBlockSize = 16;
+  for (int batch = 0; batch < n_batch; ++batch) {
+    const int8_t* matrix_ptr = matrix;
+    const uint8_t* ledger_ptr = ledger;
+    for (int row = 0; row < m_rows; ++row) {
+      int32_t dot_product = 0;
+      const int block_count = *ledger_ptr++;
+      for (int block = 0; block < block_count; ++block) {
+        const int8_t* vector_block =
+            vectors + batch * m_cols + *ledger_ptr++ * kBlockSize;
+        dot_product += optimized_ops::rvv::DotProductInt8(
+            kBlockSize, matrix_ptr, vector_block);
+        matrix_ptr += kBlockSize;
+      }
+      float scale = scaling_factors[batch];
+      if (per_channel_scale != nullptr) {
+        scale *= per_channel_scale[row];
+      }
+      result[batch * m_rows + row] += dot_product * scale;
+    }
+  }
+#else
   PortableSparseMatrixBatchVectorMultiplyAccumulate(
       matrix, ledger, m_rows, m_cols, vectors, scaling_factors, n_batch, result,
       per_channel_scale);
+#endif
 }
 
 void MatrixBatchVectorMultiplyAccumulate(
@@ -269,9 +364,26 @@ void MatrixBatchVectorMultiplyAccumulate(
     const int8_t* input_to_gate_weights, int32_t multiplier, int32_t shift,
     int32_t n_batch, int32_t n_input, int32_t n_output, int32_t output_zp,
     int32_t* scratch, int16_t* output, CpuBackendContext* context) {
+#if defined(__riscv_vector)
+  for (int batch = 0; batch < n_batch; ++batch) {
+    for (int row = 0; row < n_output; ++row) {
+      int32_t value = bias[row] + optimized_ops::rvv::DotProductInt8(
+                                      n_input, input + batch * n_input,
+                                      input_to_gate_weights + row * n_input);
+      value = MultiplyByQuantizedMultiplier(value, multiplier, shift);
+      value += output_zp + output[batch * n_output + row];
+      value = std::min<int32_t>(std::numeric_limits<int16_t>::max(),
+                                std::max<int32_t>(
+                                    std::numeric_limits<int16_t>::min(),
+                                    value));
+      output[batch * n_output + row] = static_cast<int16_t>(value);
+    }
+  }
+#else
   PortableMatrixBatchVectorMultiplyAccumulate(
       input, bias, input_to_gate_weights, multiplier, shift, n_batch, n_input,
       n_output, output_zp, scratch, output, context);
+#endif
 }
 
 void MatrixBatchVectorMultiplyAccumulate(
@@ -279,9 +391,25 @@ void MatrixBatchVectorMultiplyAccumulate(
     const int8_t* input_to_gate_weights, int32_t multiplier, int32_t shift,
     int32_t n_batch, int32_t n_input, int32_t n_output, int32_t output_zp,
     int32_t* scratch, int8_t* output, CpuBackendContext* context) {
+#if defined(__riscv_vector)
+  for (int batch = 0; batch < n_batch; ++batch) {
+    for (int row = 0; row < n_output; ++row) {
+      int32_t value = bias[row] + optimized_ops::rvv::DotProductInt8(
+                                      n_input, input + batch * n_input,
+                                      input_to_gate_weights + row * n_input);
+      value = MultiplyByQuantizedMultiplier(value, multiplier, shift);
+      value += output_zp + output[batch * n_output + row];
+      value = std::min<int32_t>(std::numeric_limits<int8_t>::max(),
+                                std::max<int32_t>(
+                                    std::numeric_limits<int8_t>::min(), value));
+      output[batch * n_output + row] = static_cast<int8_t>(value);
+    }
+  }
+#else
   PortableMatrixBatchVectorMultiplyAccumulate(
       input, bias, input_to_gate_weights, multiplier, shift, n_batch, n_input,
       n_output, output_zp, scratch, output, context);
+#endif
 }
 
 void MatrixScalarMultiplyAccumulate(const int8_t* matrix, int32_t scalar,
@@ -495,7 +623,24 @@ void ReductionSumVector(const int8_t* input_vector, int32_t* output_vector,
 
 void MeanStddevNormalization(const float* input_vector, float* output_vector,
                              int v_size, int n_batch) {
+#if defined(__riscv_vector)
+  constexpr float kNormalizationConstant = 1e-8f;
+  for (int batch = 0; batch < n_batch; ++batch) {
+    const float mean =
+        optimized_ops::rvv::SumFloat(v_size, input_vector) / v_size;
+    const float variance = optimized_ops::rvv::SumSquaredDifferenceFloat(
+                               v_size, input_vector, mean) /
+                           v_size;
+    const float inverse_stddev =
+        1.0f / std::sqrt(variance + kNormalizationConstant);
+    optimized_ops::rvv::NormalizeFloat(v_size, input_vector, mean,
+                                       inverse_stddev, output_vector);
+    input_vector += v_size;
+    output_vector += v_size;
+  }
+#else
   PortableMeanStddevNormalization(input_vector, output_vector, v_size, n_batch);
+#endif
 }
 
 void TwoGateSaturatingAdd(const int8_t* input, int8_t input_zp,

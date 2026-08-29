@@ -543,6 +543,19 @@ TEST(RvvOpsTest, TensorUtilityKernelsHandleTail) {
   const std::array<int8_t, 7> expected_rounding = {
       -127, -3, -2, -1, 1, 2, 127};
   EXPECT_EQ(rounding_output, expected_rounding);
+
+  const float mean = rvv::SumFloat(kTestSize, lhs.data()) / kTestSize;
+  float expected_squared_difference = 0.0f;
+  for (float value : lhs) {
+    const float difference = value - mean;
+    expected_squared_difference += difference * difference;
+  }
+  EXPECT_NEAR(rvv::SumSquaredDifferenceFloat(kTestSize, lhs.data(), mean),
+              expected_squared_difference, 1e-5f);
+  rvv::NormalizeFloat(kTestSize, lhs.data(), mean, 0.25f, output.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_FLOAT_EQ(output[i], (lhs[i] - mean) * 0.25f);
+  }
 }
 
 #else

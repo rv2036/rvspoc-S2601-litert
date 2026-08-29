@@ -47,6 +47,7 @@ limitations under the License.
 #define __riscv_vfadd_vf_f32m1 vfadd_vf_f32m1
 #define __riscv_vfadd_vv_f32m1 vfadd_vv_f32m1
 #define __riscv_vfrsub_vf_f32m1 vfrsub_vf_f32m1
+#define __riscv_vfsub_vf_f32m1 vfsub_vf_f32m1
 #define __riscv_vadd_vv_i32m1 vadd_vv_i32m1
 #define __riscv_vadd_vv_u32m1 vadd_vv_u32m1
 #define __riscv_vadd_vx_i32m1 vadd_vx_i32m1
@@ -665,6 +666,38 @@ inline float SumFloat(size_t size, const float* input) {
   return sum;
 }
 
+inline float SumSquaredDifferenceFloat(size_t size, const float* input,
+                                       float mean) {
+  float sum = 0.0f;
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    vfloat32m1_t difference = __riscv_vle32_v_f32m1(input, vl);
+    difference = __riscv_vfsub_vf_f32m1(difference, mean, vl);
+    const vfloat32m1_t squared =
+        __riscv_vfmul_vv_f32m1(difference, difference, vl);
+    const vfloat32m1_t seed = __riscv_vfmv_v_f_f32m1(sum, vl);
+    sum = __riscv_vfmv_f_s_f32m1_f32(
+        __riscv_vfredosum_vs_f32m1_f32m1(squared, seed, vl));
+    input += vl;
+    size -= vl;
+  }
+  return sum;
+}
+
+inline void NormalizeFloat(size_t size, const float* input, float mean,
+                           float inverse_stddev, float* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    vfloat32m1_t value = __riscv_vle32_v_f32m1(input, vl);
+    value = __riscv_vfsub_vf_f32m1(value, mean, vl);
+    value = __riscv_vfmul_vf_f32m1(value, inverse_stddev, vl);
+    __riscv_vse32_v_f32m1(output, value, vl);
+    input += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
 inline void MinMaxFloat(size_t size, const float* input, bool include_zero,
                         float* min_value, float* max_value) {
   float minimum = include_zero ? 0.0f : input[0];
@@ -1094,6 +1127,7 @@ inline void AffineQuantizeInt16(size_t size, const float* input, float scale,
 #undef __riscv_vfadd_vf_f32m1
 #undef __riscv_vfadd_vv_f32m1
 #undef __riscv_vfrsub_vf_f32m1
+#undef __riscv_vfsub_vf_f32m1
 #undef __riscv_vadd_vv_i32m1
 #undef __riscv_vadd_vv_u32m1
 #undef __riscv_vadd_vx_i32m1
