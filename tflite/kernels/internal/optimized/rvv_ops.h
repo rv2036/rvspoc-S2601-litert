@@ -27,8 +27,11 @@ limitations under the License.
 #if defined(__clang__) && __clang_major__ < 17
 #define __riscv_vsetvl_e32m1 vsetvl_e32m1
 #define __riscv_vsetvl_e8m1 vsetvl_e8m1
+#define __riscv_vle8_v_i8mf4 vle8_v_i8mf4
 #define __riscv_vle8_v_i8m1 vle8_v_i8m1
+#define __riscv_vle8_v_u8mf4 vle8_v_u8mf4
 #define __riscv_vle8_v_u8m1 vle8_v_u8m1
+#define __riscv_vle16_v_i16mf2 vle16_v_i16mf2
 #define __riscv_vle32_v_f32m1 vle32_v_f32m1
 #define __riscv_vle32_v_i32m1 vle32_v_i32m1
 #define __riscv_vse8_v_i8m1 vse8_v_i8m1
@@ -37,6 +40,7 @@ limitations under the License.
 #define __riscv_vse32_v_i32m1 vse32_v_i32m1
 #define __riscv_vfadd_vf_f32m1 vfadd_vf_f32m1
 #define __riscv_vfadd_vv_f32m1 vfadd_vv_f32m1
+#define __riscv_vfcvt_f_x_v_f32m1 vfcvt_f_x_v_f32m1
 #define __riscv_vfmax_vf_f32m1 vfmax_vf_f32m1
 #define __riscv_vfmin_vf_f32m1 vfmin_vf_f32m1
 #define __riscv_vfmacc_vv_f32m1 vfmacc_vv_f32m1
@@ -52,9 +56,14 @@ limitations under the License.
 #define __riscv_vmin_vx_i8m1 vmin_vx_i8m1
 #define __riscv_vmin_vx_i32m1 vmin_vx_i32m1
 #define __riscv_vmul_vv_i32m1 vmul_vv_i32m1
+#define __riscv_vreinterpret_v_u32m1_i32m1 vreinterpret_v_u32m1_i32m1
+#define __riscv_vsext_vf2_i32m1 vsext_vf2_i32m1
+#define __riscv_vsext_vf4_i32m1 vsext_vf4_i32m1
+#define __riscv_vsub_vx_i32m1 vsub_vx_i32m1
 #define __riscv_vmaxu_vv_u8m1 vmaxu_vv_u8m1
 #define __riscv_vmaxu_vx_u8m1 vmaxu_vx_u8m1
 #define __riscv_vminu_vx_u8m1 vminu_vx_u8m1
+#define __riscv_vzext_vf4_u32m1 vzext_vf4_u32m1
 #endif
 
 namespace tflite {
@@ -334,6 +343,55 @@ inline void ClampUint8(size_t size, const uint8_t* input,
   }
 }
 
+inline void DequantizeInt8(size_t size, const int8_t* input,
+                           int32_t zero_point, float scale, float* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    const vint8mf4_t narrow = __riscv_vle8_v_i8mf4(input, vl);
+    vint32m1_t value = __riscv_vsext_vf4_i32m1(narrow, vl);
+    value = __riscv_vsub_vx_i32m1(value, zero_point, vl);
+    const vfloat32m1_t converted = __riscv_vfcvt_f_x_v_f32m1(value, vl);
+    __riscv_vse32_v_f32m1(
+        output, __riscv_vfmul_vf_f32m1(converted, scale, vl), vl);
+    input += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
+inline void DequantizeUint8(size_t size, const uint8_t* input,
+                            int32_t zero_point, float scale, float* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    const vuint8mf4_t narrow = __riscv_vle8_v_u8mf4(input, vl);
+    const vuint32m1_t extended = __riscv_vzext_vf4_u32m1(narrow, vl);
+    vint32m1_t value = __riscv_vreinterpret_v_u32m1_i32m1(extended);
+    value = __riscv_vsub_vx_i32m1(value, zero_point, vl);
+    const vfloat32m1_t converted = __riscv_vfcvt_f_x_v_f32m1(value, vl);
+    __riscv_vse32_v_f32m1(
+        output, __riscv_vfmul_vf_f32m1(converted, scale, vl), vl);
+    input += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
+inline void DequantizeInt16(size_t size, const int16_t* input,
+                            int32_t zero_point, float scale, float* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    const vint16mf2_t narrow = __riscv_vle16_v_i16mf2(input, vl);
+    vint32m1_t value = __riscv_vsext_vf2_i32m1(narrow, vl);
+    value = __riscv_vsub_vx_i32m1(value, zero_point, vl);
+    const vfloat32m1_t converted = __riscv_vfcvt_f_x_v_f32m1(value, vl);
+    __riscv_vse32_v_f32m1(
+        output, __riscv_vfmul_vf_f32m1(converted, scale, vl), vl);
+    input += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
 }  // namespace rvv
 }  // namespace optimized_ops
 }  // namespace tflite
@@ -341,8 +399,11 @@ inline void ClampUint8(size_t size, const uint8_t* input,
 #if defined(__clang__) && __clang_major__ < 17
 #undef __riscv_vsetvl_e32m1
 #undef __riscv_vsetvl_e8m1
+#undef __riscv_vle8_v_i8mf4
 #undef __riscv_vle8_v_i8m1
+#undef __riscv_vle8_v_u8mf4
 #undef __riscv_vle8_v_u8m1
+#undef __riscv_vle16_v_i16mf2
 #undef __riscv_vle32_v_f32m1
 #undef __riscv_vle32_v_i32m1
 #undef __riscv_vse8_v_i8m1
@@ -351,6 +412,7 @@ inline void ClampUint8(size_t size, const uint8_t* input,
 #undef __riscv_vse32_v_i32m1
 #undef __riscv_vfadd_vf_f32m1
 #undef __riscv_vfadd_vv_f32m1
+#undef __riscv_vfcvt_f_x_v_f32m1
 #undef __riscv_vfmax_vf_f32m1
 #undef __riscv_vfmin_vf_f32m1
 #undef __riscv_vfmacc_vv_f32m1
@@ -365,9 +427,14 @@ inline void ClampUint8(size_t size, const uint8_t* input,
 #undef __riscv_vmin_vx_i8m1
 #undef __riscv_vmin_vx_i32m1
 #undef __riscv_vmul_vv_i32m1
+#undef __riscv_vreinterpret_v_u32m1_i32m1
+#undef __riscv_vsext_vf2_i32m1
+#undef __riscv_vsext_vf4_i32m1
+#undef __riscv_vsub_vx_i32m1
 #undef __riscv_vmaxu_vv_u8m1
 #undef __riscv_vmaxu_vx_u8m1
 #undef __riscv_vminu_vx_u8m1
+#undef __riscv_vzext_vf4_u32m1
 #endif
 
 #endif  // defined(__riscv_vector)

@@ -168,6 +168,36 @@ TEST(RvvOpsTest, Uint8PoolingPrimitivesHandleTail) {
   }
 }
 
+TEST(RvvOpsTest, DequantizeKernelsHandleTail) {
+  std::array<int8_t, kTestSize> input_i8;
+  std::array<uint8_t, kTestSize> input_u8;
+  std::array<int16_t, kTestSize> input_i16;
+  std::array<float, kTestSize> output;
+  for (size_t i = 0; i < kTestSize; ++i) {
+    input_i8[i] = static_cast<int8_t>(static_cast<int>(i) - 18);
+    input_u8[i] = static_cast<uint8_t>((i * 17) % 251);
+    input_i16[i] = static_cast<int16_t>(static_cast<int>(i) * 29 - 400);
+  }
+
+  rvv::DequantizeInt8(kTestSize, input_i8.data(), -3, 0.125f, output.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_FLOAT_EQ(output[i],
+                    (static_cast<int32_t>(input_i8[i]) + 3) * 0.125f);
+  }
+  rvv::DequantizeUint8(kTestSize, input_u8.data(), 127, 0.25f,
+                       output.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_FLOAT_EQ(output[i],
+                    (static_cast<int32_t>(input_u8[i]) - 127) * 0.25f);
+  }
+  rvv::DequantizeInt16(kTestSize, input_i16.data(), 11, 0.0625f,
+                       output.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_FLOAT_EQ(output[i],
+                    (static_cast<int32_t>(input_i16[i]) - 11) * 0.0625f);
+  }
+}
+
 TEST(RvvOpsTest, DepthwisePrimitivesHandleTail) {
   std::array<float, kTestSize> input;
   std::array<float, kTestSize> filter;

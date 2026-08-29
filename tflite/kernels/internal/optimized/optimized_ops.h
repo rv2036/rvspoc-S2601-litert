@@ -6411,7 +6411,11 @@ inline void Dequantize(const tflite::DequantizationParams& op_params,
   const int flat_size = MatchingFlatSize(input_shape, output_shape);
 
   int i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::DequantizeUint8(flat_size, input_data, zero_point,
+                       static_cast<float>(scale), output_data);
+  return;
+#elif defined(USE_NEON)
   const float32x4_t scale_dup = vdupq_n_f32(static_cast<float>(scale));
   const float32x4_t zero_times_scale_dup =
       vdupq_n_f32(static_cast<float>(-zero_point * scale));
@@ -6433,7 +6437,7 @@ inline void Dequantize(const tflite::DequantizationParams& op_params,
     vst1q_f32(output_data + i, result_low);
     vst1q_f32(output_data + i + 4, result_high);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
   for (; i < flat_size; ++i) {
     const int32_t val = input_data[i];
     const float result = static_cast<float>(scale * (val - zero_point));
@@ -6451,7 +6455,11 @@ inline void Dequantize(const tflite::DequantizationParams& op_params,
   const int flat_size = MatchingFlatSize(input_shape, output_shape);
 
   int i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::DequantizeInt8(flat_size, input_data, zero_point,
+                      static_cast<float>(scale), output_data);
+  return;
+#elif defined(USE_NEON)
   const float32x4_t scale_dup = vdupq_n_f32(static_cast<float>(scale));
   const float32x4_t zero_times_scale_dup =
       vdupq_n_f32(static_cast<float>(-zero_point * scale));
@@ -6472,7 +6480,7 @@ inline void Dequantize(const tflite::DequantizationParams& op_params,
     vst1q_f32(output_data + i, result_low);
     vst1q_f32(output_data + i + 4, result_high);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
   for (; i < flat_size; ++i) {
     const int32_t val = input_data[i];
     const float result = static_cast<float>(scale * (val - zero_point));
@@ -6490,7 +6498,11 @@ inline void Dequantize(const tflite::DequantizationParams& op_params,
   const int flat_size = MatchingFlatSize(input_shape, output_shape);
 
   int i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::DequantizeInt16(flat_size, input_data, zero_point,
+                       static_cast<float>(scale), output_data);
+  return;
+#elif defined(USE_NEON)
   const float32x4_t scale_dup = vdupq_n_f32(static_cast<float>(scale));
   const float32x4_t zero_times_scale_dup =
       vdupq_n_f32(static_cast<float>(-zero_point * scale));
@@ -6509,7 +6521,7 @@ inline void Dequantize(const tflite::DequantizationParams& op_params,
     vst1q_f32(output_data + i, result_low);
     vst1q_f32(output_data + i + 4, result_high);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
   for (; i < flat_size; ++i) {
     const int32_t val = input_data[i];
     const float result = static_cast<float>(scale * (val - zero_point));
