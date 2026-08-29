@@ -35,6 +35,7 @@ limitations under the License.
 #define __riscv_vle32_v_f32m1 vle32_v_f32m1
 #define __riscv_vle32_v_i32m1 vle32_v_i32m1
 #define __riscv_vle32_v_u32m1 vle32_v_u32m1
+#define __riscv_vluxei8_v_u8m1 vluxei8_v_u8m1
 #define __riscv_vse8_v_i8m1 vse8_v_i8m1
 #define __riscv_vse8_v_u8m1 vse8_v_u8m1
 #define __riscv_vse32_v_f32m1 vse32_v_f32m1
@@ -102,6 +103,19 @@ inline void AddFloat(size_t size, const float* input1, const float* input2,
     __riscv_vse32_v_f32m1(output, result, vl);
     input1 += vl;
     input2 += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
+inline void LookupTableUint8(size_t size, const uint8_t* input,
+                             const uint8_t* table, uint8_t* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e8m1(size);
+    const vuint8m1_t index = __riscv_vle8_v_u8m1(input, vl);
+    const vuint8m1_t value = __riscv_vluxei8_v_u8m1(table, index, vl);
+    __riscv_vse8_v_u8m1(output, value, vl);
+    input += vl;
     output += vl;
     size -= vl;
   }
@@ -651,6 +665,7 @@ inline void DequantizeInt16(size_t size, const int16_t* input,
 #undef __riscv_vle32_v_f32m1
 #undef __riscv_vle32_v_i32m1
 #undef __riscv_vle32_v_u32m1
+#undef __riscv_vluxei8_v_u8m1
 #undef __riscv_vse8_v_i8m1
 #undef __riscv_vse8_v_u8m1
 #undef __riscv_vse32_v_f32m1

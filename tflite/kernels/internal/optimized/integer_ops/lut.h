@@ -22,6 +22,7 @@ limitations under the License.
 #endif
 
 #include "tflite/kernels/internal/optimized/optimized_ops.h"
+#include "tflite/kernels/internal/optimized/rvv_ops.h"
 
 namespace tflite {
 namespace optimized_integer_ops {
@@ -29,7 +30,11 @@ namespace optimized_integer_ops {
 inline void LookupTable(const uint8_t* input_data, int num_elements,
                         const uint8_t* lut, uint8_t* output_data) {
   int i = 0;
-#if __aarch64__ && __clang__
+#if defined(__riscv_vector)
+  optimized_ops::rvv::LookupTableUint8(num_elements, input_data, lut,
+                                       output_data);
+  i = num_elements;
+#elif __aarch64__ && __clang__
   // This code uses ARM64-only instructions.
   // TODO(b/143709993): Port to ARMv7
 

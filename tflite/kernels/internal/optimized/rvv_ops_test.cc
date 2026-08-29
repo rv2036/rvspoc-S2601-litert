@@ -367,6 +367,23 @@ TEST(RvvOpsTest, HybridDepthwiseOutputHandlesTail) {
   }
 }
 
+TEST(RvvOpsTest, LookupTableHandlesTailAndFullIndexRange) {
+  std::array<uint8_t, 256> table;
+  std::array<uint8_t, kTestSize> input;
+  std::array<uint8_t, kTestSize> output;
+  for (size_t i = 0; i < table.size(); ++i) {
+    table[i] = static_cast<uint8_t>((i * 197 + 43) & 0xff);
+  }
+  for (size_t i = 0; i < kTestSize; ++i) {
+    input[i] = static_cast<uint8_t>((i * 239 + 251) & 0xff);
+  }
+
+  rvv::LookupTableUint8(kTestSize, input.data(), table.data(), output.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(output[i], table[input[i]]);
+  }
+}
+
 TEST(RvvOpsTest, ResizeBilinear2x2HandlesTail) {
   std::array<float, kTestSize> top_left;
   std::array<float, kTestSize> top_right;
