@@ -145,6 +145,32 @@ TEST(RvvOpsTest, Int8MinMaxKernelsHandleTail) {
   for (size_t i = 0; i < kTestSize; ++i) {
     EXPECT_EQ(output[i], std::min<int8_t>(lhs[i], -3));
   }
+
+  auto accumulator = lhs;
+  rvv::MaximumInt8InPlace(kTestSize, rhs.data(), accumulator.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(accumulator[i], std::max(lhs[i], rhs[i]));
+  }
+  rvv::ClampInt8(kTestSize, accumulator.data(), -7, 9, output.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(output[i],
+              std::min<int8_t>(9, std::max<int8_t>(-7, accumulator[i])));
+  }
+}
+
+TEST(RvvOpsTest, Int8PoolingAccumulatorHandlesTail) {
+  std::array<int8_t, kTestSize> input;
+  std::array<int32_t, kTestSize> accumulator;
+  for (size_t i = 0; i < kTestSize; ++i) {
+    input[i] = static_cast<int8_t>(static_cast<int>(i % 19) - 9);
+    accumulator[i] = static_cast<int32_t>(i) * 13 - 100;
+  }
+  const auto initial = accumulator;
+
+  rvv::AccumulateInt8ToInt32(kTestSize, input.data(), accumulator.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(accumulator[i], initial[i] + input[i]);
+  }
 }
 
 TEST(RvvOpsTest, Uint8PoolingPrimitivesHandleTail) {
@@ -165,6 +191,16 @@ TEST(RvvOpsTest, Uint8PoolingPrimitivesHandleTail) {
   for (size_t i = 0; i < kTestSize; ++i) {
     EXPECT_EQ(output[i],
               std::min<uint8_t>(193, std::max<uint8_t>(37, accumulator[i])));
+  }
+
+  std::array<uint32_t, kTestSize> sum;
+  for (size_t i = 0; i < kTestSize; ++i) {
+    sum[i] = static_cast<uint32_t>(i) * 23;
+  }
+  const auto initial_sum = sum;
+  rvv::AccumulateUint8ToUint32(kTestSize, input.data(), sum.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(sum[i], initial_sum[i] + input[i]);
   }
 }
 

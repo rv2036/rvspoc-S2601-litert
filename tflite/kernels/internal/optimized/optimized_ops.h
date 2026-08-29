@@ -3118,7 +3118,12 @@ inline bool AveragePool(const PoolParams& params,
             for (int fx = filter_x_start; fx < filter_x_end; fx++) {
               const uint8_t* input_channel_ptr = input_row_ptr;
               int channel = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+              rvv::AccumulateUint8ToUint32(tranche_depth, input_channel_ptr,
+                                           acc);
+              input_channel_ptr += tranche_depth;
+              channel = tranche_depth;
+#elif defined(USE_NEON)
               for (; channel <= tranche_depth - 16; channel += 16) {
                 uint16x4_t acc_reg[4];
                 uint8x16_t input_reg = vld1q_u8(input_channel_ptr);
@@ -3145,7 +3150,7 @@ inline bool AveragePool(const PoolParams& params,
                       vaddw_u16(vld1q_u32(acc + channel + 4 * i), acc_reg[i]));
                 }
               }
-#endif
+#endif  // __riscv_vector / USE_NEON
               for (; channel < tranche_depth; ++channel) {
                 acc[channel] += *input_channel_ptr++;
               }

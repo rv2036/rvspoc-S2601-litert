@@ -25,6 +25,7 @@ limitations under the License.
 #include "tflite/kernels/internal/optimized/cpu_check.h"
 #include "tflite/kernels/internal/optimized/im2col_utils.h"
 #include "tflite/kernels/internal/optimized/neon_check.h"
+#include "tflite/kernels/internal/optimized/rvv_ops.h"
 #include "tflite/kernels/internal/quantization_util.h"
 #include "tflite/kernels/internal/reference/reference_ops.h"
 #include "tflite/kernels/internal/strided_slice_logic.h"
@@ -92,7 +93,12 @@ inline void MaxPool(const PoolParams& params, const RuntimeShape& input_shape,
             for (int fx = filter_x_start; fx < filter_x_end; fx++) {
               const int8_t* input_channel_ptr = input_row_ptr;
               int channel = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+              optimized_ops::rvv::MaximumInt8InPlace(
+                  tranche_depth, input_channel_ptr, acc);
+              input_channel_ptr += tranche_depth;
+              channel = tranche_depth;
+#elif defined(USE_NEON)
               for (; channel <= tranche_depth - 16; channel += 16) {
                 int8x16_t acc_reg = vld1q_s8(acc + channel);
                 int8x16_t input_reg = vld1q_s8(input_channel_ptr);
@@ -108,7 +114,7 @@ inline void MaxPool(const PoolParams& params, const RuntimeShape& input_shape,
                 acc_reg = vmax_s8(acc_reg, input_reg);
                 vst1_s8(acc + channel, acc_reg);
               }
-#endif
+#endif  // __riscv_vector / USE_NEON
               for (; channel < tranche_depth; ++channel) {
                 acc[channel] = std::max(acc[channel], *input_channel_ptr++);
               }
@@ -118,7 +124,12 @@ inline void MaxPool(const PoolParams& params, const RuntimeShape& input_shape,
           int8_t* output_ptr = output_data + Offset(output_shape, batch, out_y,
                                                     out_x, depth_base);
           int channel = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+          optimized_ops::rvv::ClampInt8(
+              tranche_depth, acc, params.quantized_activation_min,
+              params.quantized_activation_max, output_ptr);
+          channel = tranche_depth;
+#elif defined(USE_NEON)
           for (; channel <= tranche_depth - 16; channel += 16) {
             int8x16_t a = vld1q_s8(acc + channel);
             a = vminq_s8(a, vdupq_n_s8(params.quantized_activation_max));
@@ -131,7 +142,7 @@ inline void MaxPool(const PoolParams& params, const RuntimeShape& input_shape,
             a = vmax_s8(a, vdup_n_s8(params.quantized_activation_min));
             vst1_s8(output_ptr + channel, a);
           }
-#endif
+#endif  // __riscv_vector / USE_NEON
           for (; channel < tranche_depth; ++channel) {
             int8_t a = acc[channel];
             a = std::max<int8_t>(a, params.quantized_activation_min);
@@ -205,7 +216,12 @@ inline bool AveragePool(const PoolParams& params,
             for (int fx = filter_x_start; fx < filter_x_end; fx++) {
               const int8_t* input_channel_ptr = input_row_ptr;
               int channel = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+              optimized_ops::rvv::AccumulateInt8ToInt32(
+                  tranche_depth, input_channel_ptr, acc);
+              input_channel_ptr += tranche_depth;
+              channel = tranche_depth;
+#elif defined(USE_NEON)
               for (; channel <= tranche_depth - 16; channel += 16) {
                 int16x4_t acc_reg[4];
                 int8x16_t input_reg = vld1q_s8(input_channel_ptr);
@@ -232,7 +248,7 @@ inline bool AveragePool(const PoolParams& params,
                       vaddw_s16(vld1q_s32(acc + channel + 4 * i), acc_reg[i]));
                 }
               }
-#endif
+#endif  // __riscv_vector / USE_NEON
               for (; channel < tranche_depth; ++channel) {
                 acc[channel] += *input_channel_ptr++;
               }

@@ -34,12 +34,16 @@ limitations under the License.
 #define __riscv_vle16_v_i16mf2 vle16_v_i16mf2
 #define __riscv_vle32_v_f32m1 vle32_v_f32m1
 #define __riscv_vle32_v_i32m1 vle32_v_i32m1
+#define __riscv_vle32_v_u32m1 vle32_v_u32m1
 #define __riscv_vse8_v_i8m1 vse8_v_i8m1
 #define __riscv_vse8_v_u8m1 vse8_v_u8m1
 #define __riscv_vse32_v_f32m1 vse32_v_f32m1
 #define __riscv_vse32_v_i32m1 vse32_v_i32m1
+#define __riscv_vse32_v_u32m1 vse32_v_u32m1
 #define __riscv_vfadd_vf_f32m1 vfadd_vf_f32m1
 #define __riscv_vfadd_vv_f32m1 vfadd_vv_f32m1
+#define __riscv_vadd_vv_i32m1 vadd_vv_i32m1
+#define __riscv_vadd_vv_u32m1 vadd_vv_u32m1
 #define __riscv_vfcvt_f_x_v_f32m1 vfcvt_f_x_v_f32m1
 #define __riscv_vfmax_vf_f32m1 vfmax_vf_f32m1
 #define __riscv_vfmin_vf_f32m1 vfmin_vf_f32m1
@@ -276,6 +280,11 @@ inline void MaximumInt8(size_t size, const int8_t* input1,
   }
 }
 
+inline void MaximumInt8InPlace(size_t size, const int8_t* input,
+                               int8_t* accumulator) {
+  MaximumInt8(size, input, accumulator, accumulator);
+}
+
 inline void MaximumScalarInt8(size_t size, int8_t scalar,
                               const int8_t* input, int8_t* output) {
   while (size != 0) {
@@ -314,6 +323,36 @@ inline void MinimumScalarInt8(size_t size, int8_t scalar,
   }
 }
 
+inline void ClampInt8(size_t size, const int8_t* input,
+                      int8_t activation_min, int8_t activation_max,
+                      int8_t* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e8m1(size);
+    vint8m1_t value = __riscv_vle8_v_i8m1(input, vl);
+    value = __riscv_vmax_vx_i8m1(value, activation_min, vl);
+    value = __riscv_vmin_vx_i8m1(value, activation_max, vl);
+    __riscv_vse8_v_i8m1(output, value, vl);
+    input += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
+inline void AccumulateInt8ToInt32(size_t size, const int8_t* input,
+                                  int32_t* accumulator) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    const vint8mf4_t narrow = __riscv_vle8_v_i8mf4(input, vl);
+    const vint32m1_t value = __riscv_vsext_vf4_i32m1(narrow, vl);
+    const vint32m1_t acc = __riscv_vle32_v_i32m1(accumulator, vl);
+    __riscv_vse32_v_i32m1(accumulator,
+                           __riscv_vadd_vv_i32m1(acc, value, vl), vl);
+    input += vl;
+    accumulator += vl;
+    size -= vl;
+  }
+}
+
 inline void MaximumUint8InPlace(size_t size, const uint8_t* input,
                                 uint8_t* accumulator) {
   while (size != 0) {
@@ -322,6 +361,21 @@ inline void MaximumUint8InPlace(size_t size, const uint8_t* input,
     const vuint8m1_t acc = __riscv_vle8_v_u8m1(accumulator, vl);
     __riscv_vse8_v_u8m1(accumulator,
                          __riscv_vmaxu_vv_u8m1(acc, value, vl), vl);
+    input += vl;
+    accumulator += vl;
+    size -= vl;
+  }
+}
+
+inline void AccumulateUint8ToUint32(size_t size, const uint8_t* input,
+                                    uint32_t* accumulator) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    const vuint8mf4_t narrow = __riscv_vle8_v_u8mf4(input, vl);
+    const vuint32m1_t value = __riscv_vzext_vf4_u32m1(narrow, vl);
+    const vuint32m1_t acc = __riscv_vle32_v_u32m1(accumulator, vl);
+    __riscv_vse32_v_u32m1(accumulator,
+                           __riscv_vadd_vv_u32m1(acc, value, vl), vl);
     input += vl;
     accumulator += vl;
     size -= vl;
@@ -406,12 +460,16 @@ inline void DequantizeInt16(size_t size, const int16_t* input,
 #undef __riscv_vle16_v_i16mf2
 #undef __riscv_vle32_v_f32m1
 #undef __riscv_vle32_v_i32m1
+#undef __riscv_vle32_v_u32m1
 #undef __riscv_vse8_v_i8m1
 #undef __riscv_vse8_v_u8m1
 #undef __riscv_vse32_v_f32m1
 #undef __riscv_vse32_v_i32m1
+#undef __riscv_vse32_v_u32m1
 #undef __riscv_vfadd_vf_f32m1
 #undef __riscv_vfadd_vv_f32m1
+#undef __riscv_vadd_vv_i32m1
+#undef __riscv_vadd_vv_u32m1
 #undef __riscv_vfcvt_f_x_v_f32m1
 #undef __riscv_vfmax_vf_f32m1
 #undef __riscv_vfmin_vf_f32m1
