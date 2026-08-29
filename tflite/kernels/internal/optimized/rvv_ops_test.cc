@@ -570,6 +570,21 @@ TEST(RvvOpsTest, TensorUtilityKernelsHandleTail) {
   EXPECT_EQ(sum_i16, expected_sum_i16);
   EXPECT_EQ(sum_square_i16, expected_sum_square_i16);
 
+  std::array<uint8_t, 16> packed_4bit;
+  std::array<int8_t, 32> input_4bit;
+  int32_t expected_4bit_dot = 0;
+  for (size_t i = 0; i < packed_4bit.size(); ++i) {
+    const uint8_t upper = static_cast<uint8_t>((i * 5) & 15);
+    const uint8_t lower = static_cast<uint8_t>((15 - i) & 15);
+    packed_4bit[i] = static_cast<uint8_t>((upper << 4) | lower);
+    input_4bit[i] = static_cast<int8_t>(static_cast<int>(i) - 8);
+    input_4bit[i + 16] = static_cast<int8_t>(7 - static_cast<int>(i));
+    expected_4bit_dot += upper * input_4bit[i] + lower * input_4bit[i + 16];
+  }
+  EXPECT_EQ(rvv::DotProductPacked4Bit(packed_4bit.size(),
+                                      packed_4bit.data(), input_4bit.data()),
+            expected_4bit_dot);
+
   rvv::MultiplyInt16RoundingDivideByPOT(
       kTestSize, lhs_i16.data(), rhs_i16.data(), 7, output_i16.data());
   for (size_t i = 0; i < kTestSize; ++i) {

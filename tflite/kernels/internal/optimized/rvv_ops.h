@@ -27,6 +27,7 @@ limitations under the License.
 #if defined(__clang__) && __clang_major__ < 17
 #define __riscv_vsetvl_e32m1 vsetvl_e32m1
 #define __riscv_vsetvl_e8m1 vsetvl_e8m1
+#define __riscv_vsetvl_e8mf4 vsetvl_e8mf4
 #define __riscv_vsetvl_e16mf2 vsetvl_e16mf2
 #define __riscv_vle8_v_i8mf4 vle8_v_i8mf4
 #define __riscv_vle8_v_i8m1 vle8_v_i8m1
@@ -112,6 +113,8 @@ limitations under the License.
 #define __riscv_vmaxu_vx_u8m1 vmaxu_vx_u8m1
 #define __riscv_vminu_vx_u8m1 vminu_vx_u8m1
 #define __riscv_vzext_vf4_u32m1 vzext_vf4_u32m1
+#define __riscv_vsrl_vx_u8mf4 vsrl_vx_u8mf4
+#define __riscv_vand_vx_u8mf4 vand_vx_u8mf4
 #define __riscv_vwmul_vv_i32m1 vwmul_vv_i32m1
 #define __riscv_vand_vx_i32m1 vand_vx_i32m1
 #define __riscv_vsra_vx_i32m1 vsra_vx_i32m1
@@ -317,6 +320,19 @@ inline void MulScalarFloat(size_t size, float scalar, const float* input,
   }
 }
 
+inline void MulScalarFloat(size_t size, float scalar, const float* input,
+                           float* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    const vfloat32m1_t value = __riscv_vle32_v_f32m1(input, vl);
+    __riscv_vse32_v_f32m1(
+        output, __riscv_vfmul_vf_f32m1(value, scalar, vl), vl);
+    input += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
 inline void MulInt32(size_t size, const int32_t* input1,
                      const int32_t* input2, int32_t activation_min,
                      int32_t activation_max, int32_t* output) {
@@ -394,6 +410,26 @@ inline void ScaleBiasClampInt32ToFloat(
     channel_scale += vl;
     bias += vl;
     output += vl;
+    size -= vl;
+  }
+}
+
+inline void MulAddScaledInt32ToFloat(size_t size, const int32_t* input,
+                                     const float* channel_scale,
+                                     float scalar, float* accumulator) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    vfloat32m1_t value = __riscv_vfcvt_f_x_v_f32m1(
+        __riscv_vle32_v_i32m1(input, vl), vl);
+    value = __riscv_vfmul_vf_f32m1(value, scalar, vl);
+    value = __riscv_vfmul_vv_f32m1(
+        value, __riscv_vle32_v_f32m1(channel_scale, vl), vl);
+    value = __riscv_vfadd_vv_f32m1(
+        value, __riscv_vle32_v_f32m1(accumulator, vl), vl);
+    __riscv_vse32_v_f32m1(accumulator, value, vl);
+    input += vl;
+    channel_scale += vl;
+    accumulator += vl;
     size -= vl;
   }
 }
@@ -796,6 +832,36 @@ inline int32_t DotProductInt8(size_t size, const int8_t* input1,
     input1 += vl;
     input2 += vl;
     size -= vl;
+  }
+  return sum;
+}
+
+inline int32_t DotProductPacked4Bit(size_t packed_size,
+                                    const uint8_t* packed_weights,
+                                    const int8_t* input) {
+  int32_t sum = 0;
+  size_t offset = 0;
+  while (offset < packed_size) {
+    const size_t vl = __riscv_vsetvl_e8mf4(packed_size - offset);
+    const vuint8mf4_t packed =
+        __riscv_vle8_v_u8mf4(packed_weights + offset, vl);
+    const vuint8mf4_t upper = __riscv_vsrl_vx_u8mf4(packed, 4, vl);
+    const vuint8mf4_t lower = __riscv_vand_vx_u8mf4(packed, 15, vl);
+    const vint32m1_t upper_wide = __riscv_vreinterpret_v_u32m1_i32m1(
+        __riscv_vzext_vf4_u32m1(upper, vl));
+    const vint32m1_t lower_wide = __riscv_vreinterpret_v_u32m1_i32m1(
+        __riscv_vzext_vf4_u32m1(lower, vl));
+    const vint32m1_t upper_input = __riscv_vsext_vf4_i32m1(
+        __riscv_vle8_v_i8mf4(input + offset, vl), vl);
+    const vint32m1_t lower_input = __riscv_vsext_vf4_i32m1(
+        __riscv_vle8_v_i8mf4(input + packed_size + offset, vl), vl);
+    vint32m1_t product =
+        __riscv_vmul_vv_i32m1(upper_wide, upper_input, vl);
+    product = __riscv_vmacc_vv_i32m1(product, lower_wide, lower_input, vl);
+    const vint32m1_t seed = __riscv_vmv_v_x_i32m1(sum, vl);
+    sum = __riscv_vmv_x_s_i32m1_i32(
+        __riscv_vredsum_vs_i32m1_i32m1(product, seed, vl));
+    offset += vl;
   }
   return sum;
 }
@@ -1252,6 +1318,7 @@ inline void AffineQuantizeInt16(size_t size, const float* input, float scale,
 #if defined(__clang__) && __clang_major__ < 17
 #undef __riscv_vsetvl_e32m1
 #undef __riscv_vsetvl_e8m1
+#undef __riscv_vsetvl_e8mf4
 #undef __riscv_vsetvl_e16mf2
 #undef __riscv_vle8_v_i8mf4
 #undef __riscv_vle8_v_i8m1
@@ -1328,6 +1395,8 @@ inline void AffineQuantizeInt16(size_t size, const float* input, float scale,
 #undef __riscv_vmaxu_vx_u8m1
 #undef __riscv_vminu_vx_u8m1
 #undef __riscv_vzext_vf4_u32m1
+#undef __riscv_vsrl_vx_u8mf4
+#undef __riscv_vand_vx_u8mf4
 #undef __riscv_vwmul_vv_i32m1
 #undef __riscv_vand_vx_i32m1
 #undef __riscv_vsra_vx_i32m1
