@@ -585,6 +585,32 @@ TEST(RvvOpsTest, TensorUtilityKernelsHandleTail) {
                                       packed_4bit.data(), input_4bit.data()),
             expected_4bit_dot);
 
+  std::array<uint8_t, kTestSize> requantized_u8;
+  std::array<int8_t, kTestSize> requantized_i8;
+  constexpr int32_t kRequantMultiplier = 1879048192;
+  constexpr int kRequantShift = -3;
+  rvv::RequantizeInt8(kTestSize, lhs_i8.data(), kRequantMultiplier,
+                      kRequantShift, -7, 113, 0, 255,
+                      reinterpret_cast<int8_t*>(requantized_u8.data()));
+  rvv::RequantizeUint8(kTestSize,
+                       reinterpret_cast<const uint8_t*>(rhs_i8.data()),
+                       kRequantMultiplier, kRequantShift, 129, -11, -128, 127,
+                       reinterpret_cast<uint8_t*>(requantized_i8.data()));
+  for (size_t i = 0; i < kTestSize; ++i) {
+    int32_t expected_u8 = tflite::MultiplyByQuantizedMultiplier(
+                              static_cast<int32_t>(lhs_i8[i]) + 7,
+                              kRequantMultiplier, kRequantShift) +
+                          113;
+    expected_u8 = std::min(255, std::max(0, expected_u8));
+    EXPECT_EQ(requantized_u8[i], expected_u8);
+    int32_t expected_i8 = tflite::MultiplyByQuantizedMultiplier(
+                              static_cast<uint8_t>(rhs_i8[i]) - 129,
+                              kRequantMultiplier, kRequantShift) -
+                          11;
+    expected_i8 = std::min(127, std::max(-128, expected_i8));
+    EXPECT_EQ(requantized_i8[i], expected_i8);
+  }
+
   rvv::MultiplyInt16RoundingDivideByPOT(
       kTestSize, lhs_i16.data(), rhs_i16.data(), 7, output_i16.data());
   for (size_t i = 0; i < kTestSize; ++i) {

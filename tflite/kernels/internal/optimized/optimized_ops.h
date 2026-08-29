@@ -5773,6 +5773,14 @@ inline void Requantize<int8_t, uint8_t>(const int8_t* input_data, int32_t size,
   static constexpr int32_t kMinOutput = std::numeric_limits<uint8_t>::min();
   static constexpr int32_t kMaxOutput = std::numeric_limits<uint8_t>::max();
 
+#if defined(__riscv_vector)
+  rvv::RequantizeInt8(size, input_data, effective_scale_multiplier,
+                      effective_scale_shift, input_zeropoint,
+                      output_zeropoint, kMinOutput, kMaxOutput,
+                      reinterpret_cast<int8_t*>(output_data));
+  return;
+#endif
+
   int i = 0;
 #ifdef USE_NEON
   // Constants.
@@ -5860,6 +5868,14 @@ inline void Requantize<uint8_t, int8_t>(const uint8_t* input_data, int32_t size,
   static constexpr int32_t kMinOutput = std::numeric_limits<int8_t>::min();
   static constexpr int32_t kMaxOutput = std::numeric_limits<int8_t>::max();
 
+#if defined(__riscv_vector)
+  rvv::RequantizeUint8(size, input_data, effective_scale_multiplier,
+                       effective_scale_shift, input_zeropoint,
+                       output_zeropoint, kMinOutput, kMaxOutput,
+                       reinterpret_cast<uint8_t*>(output_data));
+  return;
+#endif
+
   int i = 0;
 #ifdef USE_NEON
   // Constants.
@@ -5938,6 +5954,13 @@ inline void Requantize<int8_t, int8_t>(const int8_t* input_data, int32_t size,
   static constexpr int32_t kMinOutput = std::numeric_limits<int8_t>::min();
   static constexpr int32_t kMaxOutput = std::numeric_limits<int8_t>::max();
 
+#if defined(__riscv_vector)
+  rvv::RequantizeInt8(size, input_data, effective_scale_multiplier,
+                      effective_scale_shift, input_zeropoint,
+                      output_zeropoint, kMinOutput, kMaxOutput, output_data);
+  return;
+#endif
+
   int i = 0;
 #ifdef USE_NEON
   // Constants.
@@ -6014,6 +6037,13 @@ inline void Requantize<uint8_t, uint8_t>(
 
   static constexpr int32_t kMinOutput = std::numeric_limits<uint8_t>::min();
   static constexpr int32_t kMaxOutput = std::numeric_limits<uint8_t>::max();
+
+#if defined(__riscv_vector)
+  rvv::RequantizeUint8(size, input_data, effective_scale_multiplier,
+                       effective_scale_shift, input_zeropoint,
+                       output_zeropoint, kMinOutput, kMaxOutput, output_data);
+  return;
+#endif
 
   int i = 0;
 #ifdef USE_NEON

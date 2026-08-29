@@ -1060,6 +1060,60 @@ inline void MultiplyAccumulateInt16(size_t size, const int16_t* input1,
   }
 }
 
+inline vint32m1_t Requantize(vint32m1_t value, int32_t input_zero_point,
+                             int32_t multiplier, int shift,
+                             int32_t output_zero_point, int32_t output_min,
+                             int32_t output_max, size_t vl) {
+  value = __riscv_vsub_vx_i32m1(value, input_zero_point, vl);
+  value = MultiplyByQuantizedMultiplier(value, multiplier, shift, vl);
+  value = __riscv_vadd_vx_i32m1(value, output_zero_point, vl);
+  value = __riscv_vmax_vx_i32m1(value, output_min, vl);
+  return __riscv_vmin_vx_i32m1(value, output_max, vl);
+}
+
+inline void RequantizeInt8(size_t size, const int8_t* input,
+                           int32_t multiplier, int shift,
+                           int32_t input_zero_point,
+                           int32_t output_zero_point, int32_t output_min,
+                           int32_t output_max, int8_t* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    vint32m1_t value = __riscv_vsext_vf4_i32m1(
+        __riscv_vle8_v_i8mf4(input, vl), vl);
+    value = Requantize(value, input_zero_point, multiplier, shift,
+                       output_zero_point, output_min, output_max, vl);
+    const vint16mf2_t narrowed16 =
+        __riscv_vnsra_wx_i16mf2(value, 0, vl);
+    __riscv_vse8_v_i8mf4(
+        output, __riscv_vnsra_wx_i8mf4(narrowed16, 0, vl), vl);
+    input += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
+inline void RequantizeUint8(size_t size, const uint8_t* input,
+                            int32_t multiplier, int shift,
+                            int32_t input_zero_point,
+                            int32_t output_zero_point, int32_t output_min,
+                            int32_t output_max, uint8_t* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    vint32m1_t value = __riscv_vreinterpret_v_u32m1_i32m1(
+        __riscv_vzext_vf4_u32m1(__riscv_vle8_v_u8mf4(input, vl), vl));
+    value = Requantize(value, input_zero_point, multiplier, shift,
+                       output_zero_point, output_min, output_max, vl);
+    const vint16mf2_t narrowed16 =
+        __riscv_vnsra_wx_i16mf2(value, 0, vl);
+    __riscv_vse8_v_i8mf4(
+        reinterpret_cast<int8_t*>(output),
+        __riscv_vnsra_wx_i8mf4(narrowed16, 0, vl), vl);
+    input += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
 inline bool IsZeroFloat(size_t size, const float* input) {
   while (size != 0) {
     const size_t vl = __riscv_vsetvl_e32m1(size);
