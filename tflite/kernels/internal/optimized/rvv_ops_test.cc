@@ -412,6 +412,26 @@ TEST(RvvOpsTest, AffineQuantizeHandlesTailAndSaturation) {
   }
 }
 
+TEST(RvvOpsTest, ArgMinMaxPreservesFirstTieIndex) {
+  std::array<float, kTestSize> input_float;
+  std::array<int8_t, kTestSize> input_i8;
+  std::array<uint8_t, kTestSize> input_u8;
+  for (size_t i = 0; i < kTestSize; ++i) {
+    input_float[i] = static_cast<float>(static_cast<int>(i % 17) - 8);
+    input_i8[i] = static_cast<int8_t>(static_cast<int>(i % 23) - 11);
+    input_u8[i] = static_cast<uint8_t>((i * 7) % 191);
+  }
+  input_float[5] = input_float[29] = -100.0f;
+  input_float[7] = input_float[31] = 100.0f;
+  input_i8[6] = input_i8[35] = 127;
+  input_u8[4] = input_u8[34] = 255;
+
+  EXPECT_EQ(rvv::ArgMinFloat(kTestSize, input_float.data()), 5);
+  EXPECT_EQ(rvv::ArgMaxFloat(kTestSize, input_float.data()), 7);
+  EXPECT_EQ(rvv::ArgMaxInt8(kTestSize, input_i8.data()), 6);
+  EXPECT_EQ(rvv::ArgMaxUint8(kTestSize, input_u8.data()), 4);
+}
+
 TEST(RvvOpsTest, ResizeBilinear2x2HandlesTail) {
   std::array<float, kTestSize> top_left;
   std::array<float, kTestSize> top_right;

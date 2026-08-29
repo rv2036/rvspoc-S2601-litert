@@ -7630,7 +7630,9 @@ inline int ArgMinVector(const float* input_data, int size) {
   int32_t min_index = 0;
   float min_value = input_data[0];
   int32_t i = 1;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  return static_cast<int>(rvv::ArgMinFloat(size, input_data));
+#elif defined(USE_NEON)
   if (size >= 4) {
     float32x4_t min_value_f32x4 = vld1q_f32(input_data);
     const int32_t index_init[4] = {0, 1, 2, 3};
@@ -7669,7 +7671,7 @@ inline int ArgMinVector(const float* input_data, int size) {
     min_index = vget_lane_s32(min_index_s32x2, 0);
 #endif  // __aarch64__
   }
-#endif  // USE_NEON
+#endif  // __riscv_vector / USE_NEON
   // Leftover loop.
   for (; i < size; ++i) {
     const float curr_value = input_data[i];
@@ -7686,7 +7688,9 @@ inline int ArgMaxVector(const float* input_data, int size) {
   int32_t max_index = 0;
   float max_value = input_data[0];
   int32_t i = 1;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  return static_cast<int>(rvv::ArgMaxFloat(size, input_data));
+#elif defined(USE_NEON)
   if (size >= 4) {
     float32x4_t max_value_f32x4 = vld1q_f32(input_data);
     const int32_t index_init[4] = {0, 1, 2, 3};
@@ -7725,7 +7729,7 @@ inline int ArgMaxVector(const float* input_data, int size) {
     max_index = vget_lane_s32(max_index_s32x2, 0);
 #endif  // __aarch64__
   }
-#endif  // USE_NEON
+#endif  // __riscv_vector / USE_NEON
   // Leftover loop.
   for (; i < size; ++i) {
     const float curr_value = input_data[i];
@@ -7742,7 +7746,9 @@ inline int ArgMaxVector(const int8_t* input_data, int size) {
   int32_t max_index = 0;
   int8_t max_value = input_data[0];
   int32_t i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  return static_cast<int>(rvv::ArgMaxInt8(size, input_data));
+#elif defined(USE_NEON)
   constexpr int VECTOR_SIZE = 16;
   if (size >= VECTOR_SIZE) {
     int8x16_t max_value_s8x16;
@@ -7773,7 +7779,7 @@ inline int ArgMaxVector(const int8_t* input_data, int size) {
     }
   }
 
-#endif  // USE_NEON
+#endif  // __riscv_vector / USE_NEON
   // Leftover loop.
   for (; i < size; ++i) {
     const int8_t curr_value = input_data[i];
@@ -7791,7 +7797,9 @@ inline int ArgMaxVector(const uint8_t* input_data, int size) {
   int32_t max_index = 0;
   uint8_t max_value = input_data[0];
   int32_t i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  return static_cast<int>(rvv::ArgMaxUint8(size, input_data));
+#elif defined(USE_NEON)
   constexpr int VECTOR_SIZE = 16;
   if (size >= VECTOR_SIZE) {
     uint8x16_t max_value_u8x16;
@@ -7822,7 +7830,7 @@ inline int ArgMaxVector(const uint8_t* input_data, int size) {
     }
   }
 
-#endif  // USE_NEON
+#endif  // __riscv_vector / USE_NEON
   // Leftover loop.
   for (; i < size; ++i) {
     const uint8_t curr_value = input_data[i];

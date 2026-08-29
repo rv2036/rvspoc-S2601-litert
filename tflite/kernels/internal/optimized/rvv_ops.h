@@ -56,6 +56,12 @@ limitations under the License.
 #define __riscv_vfmacc_vf_f32m1 vfmacc_vf_f32m1
 #define __riscv_vfmul_vf_f32m1 vfmul_vf_f32m1
 #define __riscv_vfmul_vv_f32m1 vfmul_vv_f32m1
+#define __riscv_vfmv_f_s_f32m1_f32 vfmv_f_s_f32m1_f32
+#define __riscv_vfmv_v_f_f32m1 vfmv_v_f_f32m1
+#define __riscv_vfredmax_vs_f32m1_f32m1(values, seed, vl) \
+  vfredmax_vs_f32m1_f32m1(seed, values, seed, vl)
+#define __riscv_vfredmin_vs_f32m1_f32m1(values, seed, vl) \
+  vfredmin_vs_f32m1_f32m1(seed, values, seed, vl)
 #define __riscv_vmerge_vvm_f32m1(op1, op2, mask, vl) \
   vmerge_vvm_f32m1(mask, op1, op2, vl)
 #define __riscv_vmfge_vf_f32m1_b32 vmfge_vf_f32m1_b32
@@ -69,6 +75,14 @@ limitations under the License.
 #define __riscv_vmul_vx_i32m1 vmul_vx_i32m1
 #define __riscv_vmacc_vv_i32m1 vmacc_vv_i32m1
 #define __riscv_vmv_v_x_i32m1 vmv_v_x_i32m1
+#define __riscv_vmv_v_x_i8m1 vmv_v_x_i8m1
+#define __riscv_vmv_x_s_i8m1_i8 vmv_x_s_i8m1_i8
+#define __riscv_vmv_v_x_u8m1 vmv_v_x_u8m1
+#define __riscv_vmv_x_s_u8m1_u8 vmv_x_s_u8m1_u8
+#define __riscv_vredmax_vs_i8m1_i8m1(values, seed, vl) \
+  vredmax_vs_i8m1_i8m1(seed, values, seed, vl)
+#define __riscv_vredmaxu_vs_u8m1_u8m1(values, seed, vl) \
+  vredmaxu_vs_u8m1_u8m1(seed, values, seed, vl)
 #define __riscv_vreinterpret_v_u32m1_i32m1 vreinterpret_v_u32m1_i32m1
 #define __riscv_vsext_vf2_i32m1 vsext_vf2_i32m1
 #define __riscv_vsext_vf4_i32m1 vsext_vf4_i32m1
@@ -124,6 +138,102 @@ inline void LookupTableUint8(size_t size, const uint8_t* input,
     output += vl;
     size -= vl;
   }
+}
+
+inline size_t ArgMinFloat(size_t size, const float* input) {
+  float best = input[0];
+  size_t best_index = 0;
+  size_t base = 1;
+  while (base < size) {
+    const size_t vl = __riscv_vsetvl_e32m1(size - base);
+    const vfloat32m1_t values = __riscv_vle32_v_f32m1(input + base, vl);
+    const vfloat32m1_t seed = __riscv_vfmv_v_f_f32m1(best, vl);
+    const float chunk_best = __riscv_vfmv_f_s_f32m1_f32(
+        __riscv_vfredmin_vs_f32m1_f32m1(values, seed, vl));
+    if (chunk_best < best) {
+      for (size_t lane = 0; lane < vl; ++lane) {
+        if (input[base + lane] == chunk_best) {
+          best = chunk_best;
+          best_index = base + lane;
+          break;
+        }
+      }
+    }
+    base += vl;
+  }
+  return best_index;
+}
+
+inline size_t ArgMaxFloat(size_t size, const float* input) {
+  float best = input[0];
+  size_t best_index = 0;
+  size_t base = 1;
+  while (base < size) {
+    const size_t vl = __riscv_vsetvl_e32m1(size - base);
+    const vfloat32m1_t values = __riscv_vle32_v_f32m1(input + base, vl);
+    const vfloat32m1_t seed = __riscv_vfmv_v_f_f32m1(best, vl);
+    const float chunk_best = __riscv_vfmv_f_s_f32m1_f32(
+        __riscv_vfredmax_vs_f32m1_f32m1(values, seed, vl));
+    if (chunk_best > best) {
+      for (size_t lane = 0; lane < vl; ++lane) {
+        if (input[base + lane] == chunk_best) {
+          best = chunk_best;
+          best_index = base + lane;
+          break;
+        }
+      }
+    }
+    base += vl;
+  }
+  return best_index;
+}
+
+inline size_t ArgMaxInt8(size_t size, const int8_t* input) {
+  int8_t best = input[0];
+  size_t best_index = 0;
+  size_t base = 1;
+  while (base < size) {
+    const size_t vl = __riscv_vsetvl_e8m1(size - base);
+    const vint8m1_t values = __riscv_vle8_v_i8m1(input + base, vl);
+    const vint8m1_t seed = __riscv_vmv_v_x_i8m1(best, vl);
+    const int8_t chunk_best = __riscv_vmv_x_s_i8m1_i8(
+        __riscv_vredmax_vs_i8m1_i8m1(values, seed, vl));
+    if (chunk_best > best) {
+      for (size_t lane = 0; lane < vl; ++lane) {
+        if (input[base + lane] == chunk_best) {
+          best = chunk_best;
+          best_index = base + lane;
+          break;
+        }
+      }
+    }
+    base += vl;
+  }
+  return best_index;
+}
+
+inline size_t ArgMaxUint8(size_t size, const uint8_t* input) {
+  uint8_t best = input[0];
+  size_t best_index = 0;
+  size_t base = 1;
+  while (base < size) {
+    const size_t vl = __riscv_vsetvl_e8m1(size - base);
+    const vuint8m1_t values = __riscv_vle8_v_u8m1(input + base, vl);
+    const vuint8m1_t seed = __riscv_vmv_v_x_u8m1(best, vl);
+    const uint8_t chunk_best = __riscv_vmv_x_s_u8m1_u8(
+        __riscv_vredmaxu_vs_u8m1_u8m1(values, seed, vl));
+    if (chunk_best > best) {
+      for (size_t lane = 0; lane < vl; ++lane) {
+        if (input[base + lane] == chunk_best) {
+          best = chunk_best;
+          best_index = base + lane;
+          break;
+        }
+      }
+    }
+    base += vl;
+  }
+  return best_index;
 }
 
 inline void AddScalarFloat(size_t size, float scalar, const float* input,
@@ -752,6 +862,10 @@ inline void AffineQuantizeInt16(size_t size, const float* input, float scale,
 #undef __riscv_vfmacc_vf_f32m1
 #undef __riscv_vfmul_vf_f32m1
 #undef __riscv_vfmul_vv_f32m1
+#undef __riscv_vfmv_f_s_f32m1_f32
+#undef __riscv_vfmv_v_f_f32m1
+#undef __riscv_vfredmax_vs_f32m1_f32m1
+#undef __riscv_vfredmin_vs_f32m1_f32m1
 #undef __riscv_vmerge_vvm_f32m1
 #undef __riscv_vmfge_vf_f32m1_b32
 #undef __riscv_vmax_vv_i8m1
@@ -764,6 +878,12 @@ inline void AffineQuantizeInt16(size_t size, const float* input, float scale,
 #undef __riscv_vmul_vx_i32m1
 #undef __riscv_vmacc_vv_i32m1
 #undef __riscv_vmv_v_x_i32m1
+#undef __riscv_vmv_v_x_i8m1
+#undef __riscv_vmv_x_s_i8m1_i8
+#undef __riscv_vmv_v_x_u8m1
+#undef __riscv_vmv_x_s_u8m1_u8
+#undef __riscv_vredmax_vs_i8m1_i8m1
+#undef __riscv_vredmaxu_vs_u8m1_u8m1
 #undef __riscv_vreinterpret_v_u32m1_i32m1
 #undef __riscv_vsext_vf2_i32m1
 #undef __riscv_vsext_vf4_i32m1
