@@ -7064,6 +7064,28 @@ inline void Tanh16bitPrecision(const TanhParams& params,
       static_cast<int16_t>(params.input_left_shift);
   const int size = MatchingFlatSize(input_shape, output_shape);
 
+#if defined(__riscv_vector)
+  // There are only 256 possible quantized inputs. For large tensors, build
+  // the exact scalar result for every bit pattern once and use RVV indexed
+  // loads for the data path. The recursive table call is deliberately below
+  // the threshold and therefore executes the scalar implementation.
+  if (size >= 4096) {
+    static constexpr std::array<uint8_t, 256> kInputs = [] {
+      std::array<uint8_t, 256> values{};
+      for (int value = 0; value < 256; ++value) {
+        values[value] = static_cast<uint8_t>(value);
+      }
+      return values;
+    }();
+    std::array<uint8_t, 256> outputs;
+    const RuntimeShape table_shape{256};
+    Tanh16bitPrecision(params, table_shape, kInputs.data(), table_shape,
+                       outputs.data());
+    rvv::LookupTableUint8(size, input_data, outputs.data(), output_data);
+    return;
+  }
+#endif
+
   int c = 0;
   int16_t output_zero_point = 128;
 
@@ -7173,6 +7195,28 @@ inline void Tanh16bitPrecision(const TanhParams& params,
       static_cast<int16_t>(params.input_left_shift);
   const int size = MatchingFlatSize(input_shape, output_shape);
 
+#if defined(__riscv_vector)
+  if (size >= 4096) {
+    static constexpr std::array<uint8_t, 256> kInputs = [] {
+      std::array<uint8_t, 256> values{};
+      for (int value = 0; value < 256; ++value) {
+        values[value] = static_cast<uint8_t>(value);
+      }
+      return values;
+    }();
+    std::array<uint8_t, 256> outputs;
+    const RuntimeShape table_shape{256};
+    Tanh16bitPrecision(
+        params, table_shape, reinterpret_cast<const int8_t*>(kInputs.data()),
+        table_shape, reinterpret_cast<int8_t*>(outputs.data()));
+    rvv::LookupTableUint8(size,
+                          reinterpret_cast<const uint8_t*>(input_data),
+                          outputs.data(),
+                          reinterpret_cast<uint8_t*>(output_data));
+    return;
+  }
+#endif
+
   int c = 0;
 // TODO(b/139252020): Replace GEMMLOWP_NEON with USE_NEON when the bug is fixed.
 // The converted versions of gemmlowp::tanh and gemmlowp::logistic, done by
@@ -7266,6 +7310,24 @@ inline void Logistic16bitPrecision(const LogisticParams& params,
       static_cast<int16_t>(params.input_left_shift);
   const int size = MatchingFlatSize(input_shape, output_shape);
 
+#if defined(__riscv_vector)
+  if (size >= 4096) {
+    static constexpr std::array<uint8_t, 256> kInputs = [] {
+      std::array<uint8_t, 256> values{};
+      for (int value = 0; value < 256; ++value) {
+        values[value] = static_cast<uint8_t>(value);
+      }
+      return values;
+    }();
+    std::array<uint8_t, 256> outputs;
+    const RuntimeShape table_shape{256};
+    Logistic16bitPrecision(params, table_shape, kInputs.data(), table_shape,
+                           outputs.data());
+    rvv::LookupTableUint8(size, input_data, outputs.data(), output_data);
+    return;
+  }
+#endif
+
   int c = 0;
 // TODO(b/139252020): Replace GEMMLOWP_NEON with USE_NEON when the bug is fixed.
 // The converted versions of gemmlowp::tanh and gemmlowp::logistic, done by
@@ -7358,6 +7420,28 @@ inline void Logistic16bitPrecision(const LogisticParams& params,
   const int16_t input_left_shift =
       static_cast<int16_t>(params.input_left_shift);
   const int size = MatchingFlatSize(input_shape, output_shape);
+
+#if defined(__riscv_vector)
+  if (size >= 4096) {
+    static constexpr std::array<uint8_t, 256> kInputs = [] {
+      std::array<uint8_t, 256> values{};
+      for (int value = 0; value < 256; ++value) {
+        values[value] = static_cast<uint8_t>(value);
+      }
+      return values;
+    }();
+    std::array<uint8_t, 256> outputs;
+    const RuntimeShape table_shape{256};
+    Logistic16bitPrecision(
+        params, table_shape, reinterpret_cast<const int8_t*>(kInputs.data()),
+        table_shape, reinterpret_cast<int8_t*>(outputs.data()));
+    rvv::LookupTableUint8(size,
+                          reinterpret_cast<const uint8_t*>(input_data),
+                          outputs.data(),
+                          reinterpret_cast<uint8_t*>(output_data));
+    return;
+  }
+#endif
 
   int c = 0;
   const int16_t output_zero_point = 128;
