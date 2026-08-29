@@ -1190,6 +1190,46 @@ inline void RequantizeInt32ToUint8(size_t size, const int32_t* input,
   }
 }
 
+inline void RequantizePerChannelInt32ToInt8(
+    size_t rows, ptrdiff_t row_stride, const int32_t* input,
+    int32_t multiplier, int shift, int32_t output_zero_point,
+    int32_t output_min, int32_t output_max, int8_t* output) {
+  const ptrdiff_t input_stride = row_stride * sizeof(int32_t);
+  while (rows != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(rows);
+    vint32m1_t value = vlse32_v_i32m1(input, input_stride, vl);
+    value = Requantize(value, 0, multiplier, shift, output_zero_point,
+                       output_min, output_max, vl);
+    const vint16mf2_t narrowed16 =
+        __riscv_vnsra_wx_i16mf2(value, 0, vl);
+    vsse8_v_i8mf4(
+        output, row_stride,
+        __riscv_vnsra_wx_i8mf4(narrowed16, 0, vl), vl);
+    input += vl * row_stride;
+    output += vl * row_stride;
+    rows -= vl;
+  }
+}
+
+inline void RequantizePerChannelInt32ToInt16(
+    size_t rows, ptrdiff_t row_stride, const int32_t* input,
+    int32_t multiplier, int shift, int32_t output_zero_point,
+    int32_t output_min, int32_t output_max, int16_t* output) {
+  const ptrdiff_t input_stride = row_stride * sizeof(int32_t);
+  const ptrdiff_t output_stride = row_stride * sizeof(int16_t);
+  while (rows != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(rows);
+    vint32m1_t value = vlse32_v_i32m1(input, input_stride, vl);
+    value = Requantize(value, 0, multiplier, shift, output_zero_point,
+                       output_min, output_max, vl);
+    vsse16_v_i16mf2(
+        output, output_stride, __riscv_vnsra_wx_i16mf2(value, 0, vl), vl);
+    input += vl * row_stride;
+    output += vl * row_stride;
+    rows -= vl;
+  }
+}
+
 inline bool IsZeroFloat(size_t size, const float* input) {
   while (size != 0) {
     const size_t vl = __riscv_vsetvl_e32m1(size);

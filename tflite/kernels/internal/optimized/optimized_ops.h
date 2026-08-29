@@ -5167,6 +5167,11 @@ inline void Quantize(int32_t multiplier, int32_t shift, int32_t total_size,
   ruy::profiler::ScopeLabel label("Quantize/uint8_t");
   int i = 0;
 
+#if defined(__riscv_vector) && !TFLITE_SINGLE_ROUNDING
+  rvv::RequantizeInt32ToUint8(total_size, scratch, multiplier, shift,
+                              output_zp, output_min, output_max, output);
+  i = total_size;
+#endif
 #ifdef USE_NEON
   const int32x4_t output_zp_dup = vdupq_n_s32(output_zp);
   const int32x4_t max_val_dup = vdupq_n_s32(output_max);
@@ -5433,6 +5438,13 @@ inline void Quantize(const int32_t* multiplier, const int32_t* shift,
 
   int c = 0;
 
+#if defined(__riscv_vector)
+  for (; c < channel_size; ++c) {
+    rvv::RequantizePerChannelInt32ToInt8(
+        rows, channel_size, scratch + c, multiplier[c], shift[c], output_zp,
+        output_min, output_max, output + c);
+  }
+#endif
 #ifdef USE_NEON
   using gemmlowp::RoundingDivideByPOT;
   for (; c <= channel_size - 8; c += 8) {
@@ -5524,6 +5536,13 @@ inline void Quantize(const int32_t* multiplier, const int32_t* shift,
 
   int c = 0;
 
+#if defined(__riscv_vector)
+  for (; c < channel_size; ++c) {
+    rvv::RequantizePerChannelInt32ToInt16(
+        rows, channel_size, scratch + c, multiplier[c], shift[c], output_zp,
+        output_min, output_max, output + c);
+  }
+#endif
 #ifdef USE_NEON
   using gemmlowp::RoundingDivideByPOT;
   for (; c <= channel_size - 8; c += 8) {

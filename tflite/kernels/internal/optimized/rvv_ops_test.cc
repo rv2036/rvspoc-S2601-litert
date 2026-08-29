@@ -652,6 +652,37 @@ TEST(RvvOpsTest, TensorUtilityKernelsHandleTail) {
     EXPECT_EQ(int32_to_uint8[i], expected);
   }
 
+  constexpr int kRows = 7;
+  constexpr int kChannels = 5;
+  std::array<int32_t, kRows * kChannels> per_channel_input;
+  std::array<int8_t, kRows * kChannels> per_channel_i8{};
+  std::array<int16_t, kRows * kChannels> per_channel_i16{};
+  for (size_t i = 0; i < per_channel_input.size(); ++i) {
+    per_channel_input[i] = static_cast<int32_t>(i * 1927 - 31000);
+  }
+  rvv::RequantizePerChannelInt32ToInt8(
+      kRows, kChannels, per_channel_input.data() + 2, kRequantMultiplier,
+      kRequantShift, -3, -117, 109, per_channel_i8.data() + 2);
+  rvv::RequantizePerChannelInt32ToInt16(
+      kRows, kChannels, per_channel_input.data() + 3, kRequantMultiplier,
+      kRequantShift, 17, -23000, 24000, per_channel_i16.data() + 3);
+  for (int row = 0; row < kRows; ++row) {
+    const int i8_index = row * kChannels + 2;
+    int32_t expected_i8 = tflite::MultiplyByQuantizedMultiplier(
+                              per_channel_input[i8_index], kRequantMultiplier,
+                              kRequantShift) -
+                          3;
+    expected_i8 = std::min(109, std::max(-117, expected_i8));
+    EXPECT_EQ(per_channel_i8[i8_index], expected_i8);
+    const int i16_index = row * kChannels + 3;
+    int32_t expected_i16 = tflite::MultiplyByQuantizedMultiplier(
+                               per_channel_input[i16_index],
+                               kRequantMultiplier, kRequantShift) +
+                           17;
+    expected_i16 = std::min(24000, std::max(-23000, expected_i16));
+    EXPECT_EQ(per_channel_i16[i16_index], expected_i16);
+  }
+
   rvv::MultiplyInt16RoundingDivideByPOT(
       kTestSize, lhs_i16.data(), rhs_i16.data(), 7, output_i16.data());
   for (size_t i = 0; i < kTestSize; ++i) {
