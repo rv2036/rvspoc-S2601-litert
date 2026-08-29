@@ -26,8 +26,13 @@ limitations under the License.
 // implemented by current GCC and Clang releases.
 #if defined(__clang__) && __clang_major__ < 17
 #define __riscv_vsetvl_e32m1 vsetvl_e32m1
+#define __riscv_vsetvl_e8m1 vsetvl_e8m1
+#define __riscv_vle8_v_i8m1 vle8_v_i8m1
+#define __riscv_vle8_v_u8m1 vle8_v_u8m1
 #define __riscv_vle32_v_f32m1 vle32_v_f32m1
 #define __riscv_vle32_v_i32m1 vle32_v_i32m1
+#define __riscv_vse8_v_i8m1 vse8_v_i8m1
+#define __riscv_vse8_v_u8m1 vse8_v_u8m1
 #define __riscv_vse32_v_f32m1 vse32_v_f32m1
 #define __riscv_vse32_v_i32m1 vse32_v_i32m1
 #define __riscv_vfadd_vf_f32m1 vfadd_vf_f32m1
@@ -37,9 +42,19 @@ limitations under the License.
 #define __riscv_vfmacc_vv_f32m1 vfmacc_vv_f32m1
 #define __riscv_vfmul_vf_f32m1 vfmul_vf_f32m1
 #define __riscv_vfmul_vv_f32m1 vfmul_vv_f32m1
+#define __riscv_vmerge_vvm_f32m1(op1, op2, mask, vl) \
+  vmerge_vvm_f32m1(mask, op1, op2, vl)
+#define __riscv_vmfge_vf_f32m1_b32 vmfge_vf_f32m1_b32
+#define __riscv_vmax_vv_i8m1 vmax_vv_i8m1
+#define __riscv_vmax_vx_i8m1 vmax_vx_i8m1
 #define __riscv_vmax_vx_i32m1 vmax_vx_i32m1
+#define __riscv_vmin_vv_i8m1 vmin_vv_i8m1
+#define __riscv_vmin_vx_i8m1 vmin_vx_i8m1
 #define __riscv_vmin_vx_i32m1 vmin_vx_i32m1
 #define __riscv_vmul_vv_i32m1 vmul_vv_i32m1
+#define __riscv_vmaxu_vv_u8m1 vmaxu_vv_u8m1
+#define __riscv_vmaxu_vx_u8m1 vmaxu_vx_u8m1
+#define __riscv_vminu_vx_u8m1 vminu_vx_u8m1
 #endif
 
 namespace tflite {
@@ -200,14 +215,138 @@ inline void HardSwishFloat(size_t size, const float* input, float* output) {
   }
 }
 
+inline void PReluScalarFloat(size_t size, float alpha, const float* input,
+                             float* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    const vfloat32m1_t value = __riscv_vle32_v_f32m1(input, vl);
+    const vfloat32m1_t scaled =
+        __riscv_vfmul_vf_f32m1(value, alpha, vl);
+    const vbool32_t nonnegative =
+        __riscv_vmfge_vf_f32m1_b32(value, 0.0f, vl);
+    const vfloat32m1_t result =
+        __riscv_vmerge_vvm_f32m1(scaled, value, nonnegative, vl);
+    __riscv_vse32_v_f32m1(output, result, vl);
+    input += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
+inline void PReluFloat(size_t size, const float* alpha, const float* input,
+                       float* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    const vfloat32m1_t value = __riscv_vle32_v_f32m1(input, vl);
+    const vfloat32m1_t slope = __riscv_vle32_v_f32m1(alpha, vl);
+    const vfloat32m1_t scaled =
+        __riscv_vfmul_vv_f32m1(value, slope, vl);
+    const vbool32_t nonnegative =
+        __riscv_vmfge_vf_f32m1_b32(value, 0.0f, vl);
+    const vfloat32m1_t result =
+        __riscv_vmerge_vvm_f32m1(scaled, value, nonnegative, vl);
+    __riscv_vse32_v_f32m1(output, result, vl);
+    alpha += vl;
+    input += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
+inline void MaximumInt8(size_t size, const int8_t* input1,
+                        const int8_t* input2, int8_t* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e8m1(size);
+    const vint8m1_t lhs = __riscv_vle8_v_i8m1(input1, vl);
+    const vint8m1_t rhs = __riscv_vle8_v_i8m1(input2, vl);
+    __riscv_vse8_v_i8m1(output, __riscv_vmax_vv_i8m1(lhs, rhs, vl), vl);
+    input1 += vl;
+    input2 += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
+inline void MaximumScalarInt8(size_t size, int8_t scalar,
+                              const int8_t* input, int8_t* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e8m1(size);
+    const vint8m1_t value = __riscv_vle8_v_i8m1(input, vl);
+    __riscv_vse8_v_i8m1(output, __riscv_vmax_vx_i8m1(value, scalar, vl), vl);
+    input += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
+inline void MinimumInt8(size_t size, const int8_t* input1,
+                        const int8_t* input2, int8_t* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e8m1(size);
+    const vint8m1_t lhs = __riscv_vle8_v_i8m1(input1, vl);
+    const vint8m1_t rhs = __riscv_vle8_v_i8m1(input2, vl);
+    __riscv_vse8_v_i8m1(output, __riscv_vmin_vv_i8m1(lhs, rhs, vl), vl);
+    input1 += vl;
+    input2 += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
+inline void MinimumScalarInt8(size_t size, int8_t scalar,
+                              const int8_t* input, int8_t* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e8m1(size);
+    const vint8m1_t value = __riscv_vle8_v_i8m1(input, vl);
+    __riscv_vse8_v_i8m1(output, __riscv_vmin_vx_i8m1(value, scalar, vl), vl);
+    input += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
+inline void MaximumUint8InPlace(size_t size, const uint8_t* input,
+                                uint8_t* accumulator) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e8m1(size);
+    const vuint8m1_t value = __riscv_vle8_v_u8m1(input, vl);
+    const vuint8m1_t acc = __riscv_vle8_v_u8m1(accumulator, vl);
+    __riscv_vse8_v_u8m1(accumulator,
+                         __riscv_vmaxu_vv_u8m1(acc, value, vl), vl);
+    input += vl;
+    accumulator += vl;
+    size -= vl;
+  }
+}
+
+inline void ClampUint8(size_t size, const uint8_t* input,
+                       uint8_t activation_min, uint8_t activation_max,
+                       uint8_t* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e8m1(size);
+    vuint8m1_t value = __riscv_vle8_v_u8m1(input, vl);
+    value = __riscv_vmaxu_vx_u8m1(value, activation_min, vl);
+    value = __riscv_vminu_vx_u8m1(value, activation_max, vl);
+    __riscv_vse8_v_u8m1(output, value, vl);
+    input += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
 }  // namespace rvv
 }  // namespace optimized_ops
 }  // namespace tflite
 
 #if defined(__clang__) && __clang_major__ < 17
 #undef __riscv_vsetvl_e32m1
+#undef __riscv_vsetvl_e8m1
+#undef __riscv_vle8_v_i8m1
+#undef __riscv_vle8_v_u8m1
 #undef __riscv_vle32_v_f32m1
 #undef __riscv_vle32_v_i32m1
+#undef __riscv_vse8_v_i8m1
+#undef __riscv_vse8_v_u8m1
 #undef __riscv_vse32_v_f32m1
 #undef __riscv_vse32_v_i32m1
 #undef __riscv_vfadd_vf_f32m1
@@ -217,9 +356,18 @@ inline void HardSwishFloat(size_t size, const float* input, float* output) {
 #undef __riscv_vfmacc_vv_f32m1
 #undef __riscv_vfmul_vf_f32m1
 #undef __riscv_vfmul_vv_f32m1
+#undef __riscv_vmerge_vvm_f32m1
+#undef __riscv_vmfge_vf_f32m1_b32
+#undef __riscv_vmax_vv_i8m1
+#undef __riscv_vmax_vx_i8m1
 #undef __riscv_vmax_vx_i32m1
+#undef __riscv_vmin_vv_i8m1
+#undef __riscv_vmin_vx_i8m1
 #undef __riscv_vmin_vx_i32m1
 #undef __riscv_vmul_vv_i32m1
+#undef __riscv_vmaxu_vv_u8m1
+#undef __riscv_vmaxu_vx_u8m1
+#undef __riscv_vminu_vx_u8m1
 #endif
 
 #endif  // defined(__riscv_vector)

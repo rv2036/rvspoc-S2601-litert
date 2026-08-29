@@ -99,6 +99,75 @@ TEST(RvvOpsTest, HardSwishMatchesScalarFormula) {
   }
 }
 
+TEST(RvvOpsTest, PReluKernelsHandleTail) {
+  std::array<float, kTestSize> input;
+  std::array<float, kTestSize> alpha;
+  std::array<float, kTestSize> output;
+  for (size_t i = 0; i < kTestSize; ++i) {
+    input[i] = static_cast<float>(static_cast<int>(i) - 18) * 0.25f;
+    alpha[i] = 0.05f * static_cast<float>((i % 5) + 1);
+  }
+
+  rvv::PReluScalarFloat(kTestSize, 0.2f, input.data(), output.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_FLOAT_EQ(output[i], input[i] >= 0.0f ? input[i] : input[i] * 0.2f);
+  }
+
+  rvv::PReluFloat(kTestSize, alpha.data(), input.data(), output.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_FLOAT_EQ(output[i],
+                    input[i] >= 0.0f ? input[i] : input[i] * alpha[i]);
+  }
+}
+
+TEST(RvvOpsTest, Int8MinMaxKernelsHandleTail) {
+  std::array<int8_t, kTestSize> lhs;
+  std::array<int8_t, kTestSize> rhs;
+  std::array<int8_t, kTestSize> output;
+  for (size_t i = 0; i < kTestSize; ++i) {
+    lhs[i] = static_cast<int8_t>(static_cast<int>(i) - 18);
+    rhs[i] = static_cast<int8_t>(12 - static_cast<int>(i));
+  }
+
+  rvv::MaximumInt8(kTestSize, lhs.data(), rhs.data(), output.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(output[i], std::max(lhs[i], rhs[i]));
+  }
+  rvv::MaximumScalarInt8(kTestSize, 3, lhs.data(), output.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(output[i], std::max<int8_t>(lhs[i], 3));
+  }
+  rvv::MinimumInt8(kTestSize, lhs.data(), rhs.data(), output.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(output[i], std::min(lhs[i], rhs[i]));
+  }
+  rvv::MinimumScalarInt8(kTestSize, -3, lhs.data(), output.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(output[i], std::min<int8_t>(lhs[i], -3));
+  }
+}
+
+TEST(RvvOpsTest, Uint8PoolingPrimitivesHandleTail) {
+  std::array<uint8_t, kTestSize> input;
+  std::array<uint8_t, kTestSize> accumulator;
+  std::array<uint8_t, kTestSize> output;
+  for (size_t i = 0; i < kTestSize; ++i) {
+    input[i] = static_cast<uint8_t>((i * 17) % 251);
+    accumulator[i] = static_cast<uint8_t>((i * 11) % 239);
+  }
+  const auto initial = accumulator;
+
+  rvv::MaximumUint8InPlace(kTestSize, input.data(), accumulator.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(accumulator[i], std::max(input[i], initial[i]));
+  }
+  rvv::ClampUint8(kTestSize, accumulator.data(), 37, 193, output.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(output[i],
+              std::min<uint8_t>(193, std::max<uint8_t>(37, accumulator[i])));
+  }
+}
+
 TEST(RvvOpsTest, DepthwisePrimitivesHandleTail) {
   std::array<float, kTestSize> input;
   std::array<float, kTestSize> filter;
