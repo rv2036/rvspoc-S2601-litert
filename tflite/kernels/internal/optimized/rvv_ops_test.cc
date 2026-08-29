@@ -345,6 +345,28 @@ TEST(RvvOpsTest, QuantizedDepthwisePrimitiveHandlesTail) {
   }
 }
 
+TEST(RvvOpsTest, HybridDepthwiseOutputHandlesTail) {
+  std::array<int32_t, kTestSize> accumulator;
+  std::array<float, kTestSize> channel_scale;
+  std::array<float, kTestSize> bias;
+  std::array<float, kTestSize> output;
+  for (size_t i = 0; i < kTestSize; ++i) {
+    accumulator[i] = static_cast<int32_t>(i) * 31 - 400;
+    channel_scale[i] = static_cast<float>((i % 7) + 1) * 0.03125f;
+    bias[i] = static_cast<float>(static_cast<int>(i % 5) - 2) * 0.125f;
+  }
+
+  rvv::ScaleBiasClampInt32ToFloat(
+      kTestSize, accumulator.data(), channel_scale.data(), 0.0625f,
+      bias.data(), -2.0f, 3.0f, output.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    const float expected = Clamp(accumulator[i] * 0.0625f * channel_scale[i] +
+                                     bias[i],
+                                 -2.0f, 3.0f);
+    EXPECT_FLOAT_EQ(output[i], expected);
+  }
+}
+
 TEST(RvvOpsTest, ResizeBilinear2x2HandlesTail) {
   std::array<float, kTestSize> top_left;
   std::array<float, kTestSize> top_right;

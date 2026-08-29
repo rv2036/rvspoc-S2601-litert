@@ -215,6 +215,29 @@ inline void MulAddInt8WithOffset(size_t size, const int8_t* input,
   }
 }
 
+inline void ScaleBiasClampInt32ToFloat(
+    size_t size, const int32_t* accumulator, const float* channel_scale,
+    float input_scale, const float* bias, float activation_min,
+    float activation_max, float* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    vfloat32m1_t value = __riscv_vfcvt_f_x_v_f32m1(
+        __riscv_vle32_v_i32m1(accumulator, vl), vl);
+    value = __riscv_vfmul_vf_f32m1(value, input_scale, vl);
+    value = __riscv_vfmul_vv_f32m1(
+        value, __riscv_vle32_v_f32m1(channel_scale, vl), vl);
+    value = __riscv_vfadd_vv_f32m1(
+        value, __riscv_vle32_v_f32m1(bias, vl), vl);
+    __riscv_vse32_v_f32m1(
+        output, Clamp(value, activation_min, activation_max, vl), vl);
+    accumulator += vl;
+    channel_scale += vl;
+    bias += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
 inline void WidenInt8ToInt32(size_t size, const int8_t* input,
                              int32_t offset, int32_t* output) {
   while (size != 0) {
