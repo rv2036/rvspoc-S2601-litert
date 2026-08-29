@@ -173,6 +173,37 @@ TEST(RvvOpsTest, Int8PoolingAccumulatorHandlesTail) {
   }
 }
 
+TEST(RvvOpsTest, QuantizedRowSumsHandleTailAndStride) {
+  constexpr int kRows = 5;
+  constexpr int kStride = 41;
+  std::array<int8_t, kRows * kStride> input_i8;
+  std::array<uint8_t, kRows * kStride> input_u8;
+  std::array<int32_t, kTestSize> output;
+  for (size_t i = 0; i < input_i8.size(); ++i) {
+    input_i8[i] = static_cast<int8_t>(static_cast<int>(i % 29) - 14);
+    input_u8[i] = static_cast<uint8_t>((i * 7) % 251);
+  }
+
+  rvv::SumInt8Rows(kTestSize, input_i8.data(), kRows, kStride,
+                   output.data());
+  for (size_t column = 0; column < kTestSize; ++column) {
+    int32_t expected = 0;
+    for (int row = 0; row < kRows; ++row) {
+      expected += input_i8[row * kStride + column];
+    }
+    EXPECT_EQ(output[column], expected);
+  }
+  rvv::SumUint8Rows(kTestSize, input_u8.data(), kRows, kStride,
+                    output.data());
+  for (size_t column = 0; column < kTestSize; ++column) {
+    int32_t expected = 0;
+    for (int row = 0; row < kRows; ++row) {
+      expected += input_u8[row * kStride + column];
+    }
+    EXPECT_EQ(output[column], expected);
+  }
+}
+
 TEST(RvvOpsTest, Uint8PoolingPrimitivesHandleTail) {
   std::array<uint8_t, kTestSize> input;
   std::array<uint8_t, kTestSize> accumulator;
