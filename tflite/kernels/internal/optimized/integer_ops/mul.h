@@ -24,6 +24,7 @@ limitations under the License.
 #include "tflite/kernels/internal/optimized/cpu_check.h"
 #include "tflite/kernels/internal/optimized/neon_check.h"
 #include "tflite/kernels/internal/optimized/optimized_ops.h"
+#include "tflite/kernels/internal/optimized/rvv_ops.h"
 #include "tflite/kernels/internal/reference/integer_ops/mul.h"
 #include "tflite/kernels/internal/types.h"
 
@@ -43,7 +44,27 @@ inline void MulElementwise(int size, const ArithmeticParams& params,
   TFLITE_DCHECK_LT(params.input2_offset, 256);
   TFLITE_DCHECK_GT(params.output_offset, -256);
   TFLITE_DCHECK_LT(params.output_offset, 256);
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  constexpr int kTranche = 256;
+  int32_t products[kTranche];
+  while (i < size) {
+    const int count = std::min(kTranche, size - i);
+    optimized_ops::rvv::MultiplyInt8ToInt32(
+        count, input1_data + i, params.input1_offset, input2_data + i,
+        params.input2_offset, products);
+    for (int j = 0; j < count; ++j) {
+      const int32 result =
+          params.output_offset +
+          MultiplyByQuantizedMultiplier(products[j], params.output_multiplier,
+                                        params.output_shift);
+      output_data[i + j] = static_cast<int8>(std::min(
+          params.quantized_activation_max,
+          std::max(params.quantized_activation_min, result)));
+    }
+    i += count;
+  }
+  return;
+#elif defined(USE_NEON)
   const int16x8_t input1_offset_vector = vdupq_n_s16(params.input1_offset);
   const int16x8_t input2_offset_vector = vdupq_n_s16(params.input2_offset);
   const int16x8_t output_offset_vector = vdupq_n_s16(params.output_offset);
@@ -120,7 +141,7 @@ inline void MulElementwise(int size, const ArithmeticParams& params,
                                   vminq_s8(output_activation_max_vector, p));
     vst1q_s8(output_data + i, clamped);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
 
   for (; i < size; ++i) {
     const int32 input1_val = params.input1_offset + input1_data[i];
@@ -151,7 +172,26 @@ inline void MulSimpleBroadcast(int size, const ArithmeticParams& params,
   TFLITE_DCHECK_LT(params.input2_offset, 256);
   TFLITE_DCHECK_GT(params.output_offset, -256);
   TFLITE_DCHECK_LT(params.output_offset, 256);
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  constexpr int kTranche = 256;
+  int32_t products[kTranche];
+  while (i < size) {
+    const int count = std::min(kTranche, size - i);
+    optimized_ops::rvv::MultiplyScalarInt8ToInt32(
+        count, input1_val, input2_data + i, params.input2_offset, products);
+    for (int j = 0; j < count; ++j) {
+      const int32 result =
+          params.output_offset +
+          MultiplyByQuantizedMultiplier(products[j], params.output_multiplier,
+                                        params.output_shift);
+      output_data[i + j] = static_cast<int8>(std::min(
+          params.quantized_activation_max,
+          std::max(params.quantized_activation_min, result)));
+    }
+    i += count;
+  }
+  return;
+#elif defined(USE_NEON)
   const auto input2_offset_vector = vdupq_n_s16(params.input2_offset);
   const auto output_offset_vector = vdupq_n_s16(params.output_offset);
   const auto output_activation_min_vector =
@@ -213,7 +253,7 @@ inline void MulSimpleBroadcast(int size, const ArithmeticParams& params,
                                   vminq_s8(output_activation_max_vector, p));
     vst1q_s8(output_data + i, clamped);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
 
   for (; i < size; ++i) {
     const int32 input2_val = params.input2_offset + input2_data[i];

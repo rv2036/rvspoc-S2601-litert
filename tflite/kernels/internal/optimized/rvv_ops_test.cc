@@ -173,6 +173,27 @@ TEST(RvvOpsTest, Int8PoolingAccumulatorHandlesTail) {
   }
 }
 
+TEST(RvvOpsTest, Int8MultiplyWideningHandlesTail) {
+  std::array<int8_t, kTestSize> lhs;
+  std::array<int8_t, kTestSize> rhs;
+  std::array<int32_t, kTestSize> output;
+  for (size_t i = 0; i < kTestSize; ++i) {
+    lhs[i] = static_cast<int8_t>(static_cast<int>(i) - 18);
+    rhs[i] = static_cast<int8_t>(static_cast<int>(i % 13) - 6);
+  }
+  rvv::MultiplyInt8ToInt32(kTestSize, lhs.data(), 7, rhs.data(), -4,
+                           output.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(output[i], (static_cast<int32_t>(lhs[i]) + 7) *
+                             (static_cast<int32_t>(rhs[i]) - 4));
+  }
+  rvv::MultiplyScalarInt8ToInt32(kTestSize, -11, rhs.data(), 3,
+                                 output.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(output[i], -11 * (static_cast<int32_t>(rhs[i]) + 3));
+  }
+}
+
 TEST(RvvOpsTest, QuantizedRowSumsHandleTailAndStride) {
   constexpr int kRows = 5;
   constexpr int kStride = 41;

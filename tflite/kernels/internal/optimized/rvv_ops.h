@@ -44,6 +44,7 @@ limitations under the License.
 #define __riscv_vfadd_vv_f32m1 vfadd_vv_f32m1
 #define __riscv_vadd_vv_i32m1 vadd_vv_i32m1
 #define __riscv_vadd_vv_u32m1 vadd_vv_u32m1
+#define __riscv_vadd_vx_i32m1 vadd_vx_i32m1
 #define __riscv_vfcvt_f_x_v_f32m1 vfcvt_f_x_v_f32m1
 #define __riscv_vfmax_vf_f32m1 vfmax_vf_f32m1
 #define __riscv_vfmin_vf_f32m1 vfmin_vf_f32m1
@@ -61,6 +62,7 @@ limitations under the License.
 #define __riscv_vmin_vx_i8m1 vmin_vx_i8m1
 #define __riscv_vmin_vx_i32m1 vmin_vx_i32m1
 #define __riscv_vmul_vv_i32m1 vmul_vv_i32m1
+#define __riscv_vmul_vx_i32m1 vmul_vx_i32m1
 #define __riscv_vmv_v_x_i32m1 vmv_v_x_i32m1
 #define __riscv_vreinterpret_v_u32m1_i32m1 vreinterpret_v_u32m1_i32m1
 #define __riscv_vsext_vf2_i32m1 vsext_vf2_i32m1
@@ -166,6 +168,43 @@ inline void MulInt32(size_t size, const int32_t* input1,
     result = __riscv_vmin_vx_i32m1(result, activation_max, vl);
     __riscv_vse32_v_i32m1(output, result, vl);
     input1 += vl;
+    input2 += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
+inline void MultiplyInt8ToInt32(size_t size, const int8_t* input1,
+                                int32_t input1_offset, const int8_t* input2,
+                                int32_t input2_offset, int32_t* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    vint32m1_t lhs = __riscv_vsext_vf4_i32m1(
+        __riscv_vle8_v_i8mf4(input1, vl), vl);
+    vint32m1_t rhs = __riscv_vsext_vf4_i32m1(
+        __riscv_vle8_v_i8mf4(input2, vl), vl);
+    lhs = __riscv_vadd_vx_i32m1(lhs, input1_offset, vl);
+    rhs = __riscv_vadd_vx_i32m1(rhs, input2_offset, vl);
+    __riscv_vse32_v_i32m1(output,
+                           __riscv_vmul_vv_i32m1(lhs, rhs, vl), vl);
+    input1 += vl;
+    input2 += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
+inline void MultiplyScalarInt8ToInt32(size_t size, int32_t input1,
+                                      const int8_t* input2,
+                                      int32_t input2_offset,
+                                      int32_t* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    vint32m1_t rhs = __riscv_vsext_vf4_i32m1(
+        __riscv_vle8_v_i8mf4(input2, vl), vl);
+    rhs = __riscv_vadd_vx_i32m1(rhs, input2_offset, vl);
+    __riscv_vse32_v_i32m1(output,
+                           __riscv_vmul_vx_i32m1(rhs, input1, vl), vl);
     input2 += vl;
     output += vl;
     size -= vl;
@@ -563,6 +602,7 @@ inline void DequantizeInt16(size_t size, const int16_t* input,
 #undef __riscv_vfadd_vv_f32m1
 #undef __riscv_vadd_vv_i32m1
 #undef __riscv_vadd_vv_u32m1
+#undef __riscv_vadd_vx_i32m1
 #undef __riscv_vfcvt_f_x_v_f32m1
 #undef __riscv_vfmax_vf_f32m1
 #undef __riscv_vfmin_vf_f32m1
@@ -579,6 +619,7 @@ inline void DequantizeInt16(size_t size, const int16_t* input,
 #undef __riscv_vmin_vx_i8m1
 #undef __riscv_vmin_vx_i32m1
 #undef __riscv_vmul_vv_i32m1
+#undef __riscv_vmul_vx_i32m1
 #undef __riscv_vmv_v_x_i32m1
 #undef __riscv_vreinterpret_v_u32m1_i32m1
 #undef __riscv_vsext_vf2_i32m1
