@@ -502,8 +502,14 @@ void CwiseMul(const int16_t* input_1, const int16_t* input_2, int n_batch,
 void CwiseMul(const int16_t* input_1, const int16_t* input_2,
               int32_t multiplier, int32_t shift, int32_t n_batch,
               int32_t n_input, int32_t output_zp, int8_t* output) {
+#if defined(__riscv_vector)
+  optimized_ops::rvv::MultiplyInt16ToInt8(
+      static_cast<size_t>(n_batch) * n_input, input_1, input_2, multiplier,
+      shift, output_zp, output);
+#else
   PortableCwiseMul(input_1, input_2, multiplier, shift, n_batch, n_input,
                    output_zp, output);
+#endif
 }
 
 void CwiseAdd(const int16_t* input_1, const int16_t* input_2, int n_batch,
@@ -548,8 +554,16 @@ void VectorBatchVectorCwiseProductAccumulate(const int16_t* vector, int v_size,
                                              const int16_t* batch_vector,
                                              int n_batch, int32_t multiplier,
                                              int shift, int16_t* result) {
+#if defined(__riscv_vector)
+  for (int batch = 0; batch < n_batch; ++batch) {
+    optimized_ops::rvv::MultiplyAccumulateInt16(
+        v_size, vector, batch_vector + batch * v_size, multiplier, shift,
+        result + batch * v_size);
+  }
+#else
   PortableVectorBatchVectorCwiseProductAccumulate(
       vector, v_size, batch_vector, n_batch, multiplier, shift, result);
+#endif
 }
 
 float VectorVectorDotProduct(const float* vector1, const float* vector2,

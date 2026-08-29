@@ -569,6 +569,31 @@ TEST(RvvOpsTest, TensorUtilityKernelsHandleTail) {
         (product >> 7) + (remainder > threshold ? 1 : 0);
     EXPECT_EQ(output_i16[i], static_cast<int16_t>(expected));
   }
+
+  constexpr int32_t kMultiplier = 1879048192;
+  constexpr int kShift = -3;
+  std::array<int8_t, kTestSize> product_i8;
+  std::array<int16_t, kTestSize> accumulated = lhs_i16;
+  rvv::MultiplyInt16ToInt8(kTestSize, lhs_i16.data(), rhs_i16.data(),
+                            kMultiplier, kShift, -3, product_i8.data());
+  rvv::MultiplyAccumulateInt16(kTestSize, lhs_i16.data(), rhs_i16.data(),
+                                kMultiplier, kShift, accumulated.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    const int32_t product =
+        static_cast<int32_t>(lhs_i16[i]) * rhs_i16[i];
+    int32_t scaled = static_cast<int32_t>(
+        (static_cast<int64_t>(product) * kMultiplier + (int64_t{1} << 30)) >>
+        31);
+    constexpr int32_t kScaleMask = (1 << 3) - 1;
+    const int32_t remainder = scaled & kScaleMask;
+    const int32_t threshold =
+        (kScaleMask >> 1) + (scaled < 0 ? 1 : 0);
+    scaled = (scaled >> 3) + (remainder > threshold ? 1 : 0);
+    EXPECT_EQ(product_i8[i],
+              std::min(127, std::max(-128, scaled - 3)));
+    EXPECT_EQ(accumulated[i],
+              std::min(32767, std::max(-32768, scaled + lhs_i16[i])));
+  }
 }
 
 #else

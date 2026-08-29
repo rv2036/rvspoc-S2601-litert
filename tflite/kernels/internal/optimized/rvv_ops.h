@@ -103,6 +103,7 @@ limitations under the License.
 #define __riscv_vsub_vx_i32m1 vsub_vx_i32m1
 #define __riscv_vnsra_wx_i16mf2 vnsra_wx_i16mf2
 #define __riscv_vnsra_wx_i8mf4 vnsra_wx_i8mf4
+#define __riscv_vnsra_wx_i32m1 vnsra_wx_i32m1
 #define __riscv_vmaxu_vv_u8m1 vmaxu_vv_u8m1
 #define __riscv_vmaxu_vx_u8m1 vmaxu_vx_u8m1
 #define __riscv_vminu_vx_u8m1 vminu_vx_u8m1
@@ -112,6 +113,9 @@ limitations under the License.
 #define __riscv_vsra_vx_i32m1 vsra_vx_i32m1
 #define __riscv_vmslt_vx_i32m1_b32 vmslt_vx_i32m1_b32
 #define __riscv_vmsgt_vv_i32m1_b32 vmsgt_vv_i32m1_b32
+#define __riscv_vsll_vx_i32m1 vsll_vx_i32m1
+#define __riscv_vwmul_vx_i64m2 vwmul_vx_i64m2
+#define __riscv_vadd_vx_i64m2 vadd_vx_i64m2
 #define __riscv_vsadd_vv_i16mf2 vsadd_vv_i16mf2
 #define __riscv_vmax_vx_i16mf2 vmax_vx_i16mf2
 #define __riscv_vmin_vx_i16mf2 vmin_vx_i16mf2
@@ -856,38 +860,106 @@ inline void AddSaturatingInt16(size_t size, const int16_t* input1,
   }
 }
 
+inline vint32m1_t RoundingDivideByPOT(vint32m1_t value, int exponent,
+                                      size_t vl) {
+  const int32_t mask =
+      static_cast<int32_t>((uint32_t{1} << exponent) - 1);
+  const int32_t positive_threshold = mask >> 1;
+  const vbool32_t negative =
+      __riscv_vmslt_vx_i32m1_b32(value, 0, vl);
+  const vint32m1_t positive =
+      __riscv_vmv_v_x_i32m1(positive_threshold, vl);
+  const vint32m1_t negative_value =
+      __riscv_vmv_v_x_i32m1(positive_threshold + 1, vl);
+  const vint32m1_t threshold = __riscv_vmerge_vvm_i32m1(
+      positive, negative_value, negative, vl);
+  const vint32m1_t remainder = __riscv_vand_vx_i32m1(value, mask, vl);
+  const vbool32_t increment =
+      __riscv_vmsgt_vv_i32m1_b32(remainder, threshold, vl);
+  const vint32m1_t quotient =
+      __riscv_vsra_vx_i32m1(value, exponent, vl);
+  const vint32m1_t incremented =
+      __riscv_vadd_vx_i32m1(quotient, 1, vl);
+  return __riscv_vmerge_vvm_i32m1(quotient, incremented, increment, vl);
+}
+
+inline vint32m1_t MultiplyByQuantizedMultiplier(vint32m1_t value,
+                                                 int32_t multiplier,
+                                                 int shift, size_t vl) {
+  const int left_shift = shift > 0 ? shift : 0;
+  const int right_shift = shift > 0 ? 0 : -shift;
+  if (left_shift != 0) {
+    value = __riscv_vsll_vx_i32m1(value, left_shift, vl);
+  }
+  vint64m2_t product = __riscv_vwmul_vx_i64m2(value, multiplier, vl);
+  product = __riscv_vadd_vx_i64m2(product, int64_t{1} << 30, vl);
+  value = __riscv_vnsra_wx_i32m1(product, 31, vl);
+  return RoundingDivideByPOT(value, right_shift, vl);
+}
+
 inline void MultiplyInt16RoundingDivideByPOT(size_t size,
                                              const int16_t* input1,
                                              const int16_t* input2,
                                              int exponent, int16_t* output) {
-  const int32_t mask =
-      static_cast<int32_t>((uint32_t{1} << exponent) - 1);
-  const int32_t positive_threshold = mask >> 1;
   while (size != 0) {
     const size_t vl = __riscv_vsetvl_e16mf2(size);
     const vint16mf2_t lhs = __riscv_vle16_v_i16mf2(input1, vl);
     const vint16mf2_t rhs = __riscv_vle16_v_i16mf2(input2, vl);
     const vint32m1_t product = __riscv_vwmul_vv_i32m1(lhs, rhs, vl);
-    const vbool32_t negative =
-        __riscv_vmslt_vx_i32m1_b32(product, 0, vl);
-    const vint32m1_t positive =
-        __riscv_vmv_v_x_i32m1(positive_threshold, vl);
-    const vint32m1_t negative_value =
-        __riscv_vmv_v_x_i32m1(positive_threshold + 1, vl);
-    const vint32m1_t threshold = __riscv_vmerge_vvm_i32m1(
-        positive, negative_value, negative, vl);
-    const vint32m1_t remainder =
-        __riscv_vand_vx_i32m1(product, mask, vl);
-    const vbool32_t increment =
-        __riscv_vmsgt_vv_i32m1_b32(remainder, threshold, vl);
-    const vint32m1_t quotient =
-        __riscv_vsra_vx_i32m1(product, exponent, vl);
-    const vint32m1_t incremented =
-        __riscv_vadd_vx_i32m1(quotient, 1, vl);
-    const vint32m1_t rounded = __riscv_vmerge_vvm_i32m1(
-        quotient, incremented, increment, vl);
+    const vint32m1_t rounded = RoundingDivideByPOT(product, exponent, vl);
     __riscv_vse16_v_i16mf2(
         output, __riscv_vnsra_wx_i16mf2(rounded, 0, vl), vl);
+    input1 += vl;
+    input2 += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
+inline void MultiplyInt16ToInt8(size_t size, const int16_t* input1,
+                                const int16_t* input2, int32_t multiplier,
+                                int shift, int32_t output_zero_point,
+                                int8_t* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e16mf2(size);
+    const vint32m1_t product = __riscv_vwmul_vv_i32m1(
+        __riscv_vle16_v_i16mf2(input1, vl),
+        __riscv_vle16_v_i16mf2(input2, vl), vl);
+    vint32m1_t value =
+        MultiplyByQuantizedMultiplier(product, multiplier, shift, vl);
+    value = __riscv_vadd_vx_i32m1(value, output_zero_point, vl);
+    value = __riscv_vmax_vx_i32m1(value, -128, vl);
+    value = __riscv_vmin_vx_i32m1(value, 127, vl);
+    const vint16mf2_t narrowed16 =
+        __riscv_vnsra_wx_i16mf2(value, 0, vl);
+    __riscv_vse8_v_i8mf4(
+        output, __riscv_vnsra_wx_i8mf4(narrowed16, 0, vl), vl);
+    input1 += vl;
+    input2 += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
+inline void MultiplyAccumulateInt16(size_t size, const int16_t* input1,
+                                    const int16_t* input2,
+                                    int32_t multiplier, int shift,
+                                    int16_t* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e16mf2(size);
+    const vint32m1_t product = __riscv_vwmul_vv_i32m1(
+        __riscv_vle16_v_i16mf2(input1, vl),
+        __riscv_vle16_v_i16mf2(input2, vl), vl);
+    vint32m1_t value =
+        MultiplyByQuantizedMultiplier(product, multiplier, shift, vl);
+    value = __riscv_vadd_vv_i32m1(
+        value, __riscv_vsext_vf2_i32m1(
+                   __riscv_vle16_v_i16mf2(output, vl), vl),
+        vl);
+    value = __riscv_vmax_vx_i32m1(value, -32768, vl);
+    value = __riscv_vmin_vx_i32m1(value, 32767, vl);
+    __riscv_vse16_v_i16mf2(
+        output, __riscv_vnsra_wx_i16mf2(value, 0, vl), vl);
     input1 += vl;
     input2 += vl;
     output += vl;
@@ -1221,6 +1293,7 @@ inline void AffineQuantizeInt16(size_t size, const float* input, float scale,
 #undef __riscv_vsub_vx_i32m1
 #undef __riscv_vnsra_wx_i16mf2
 #undef __riscv_vnsra_wx_i8mf4
+#undef __riscv_vnsra_wx_i32m1
 #undef __riscv_vmaxu_vv_u8m1
 #undef __riscv_vmaxu_vx_u8m1
 #undef __riscv_vminu_vx_u8m1
@@ -1230,6 +1303,9 @@ inline void AffineQuantizeInt16(size_t size, const float* input, float scale,
 #undef __riscv_vsra_vx_i32m1
 #undef __riscv_vmslt_vx_i32m1_b32
 #undef __riscv_vmsgt_vv_i32m1_b32
+#undef __riscv_vsll_vx_i32m1
+#undef __riscv_vwmul_vx_i64m2
+#undef __riscv_vadd_vx_i64m2
 #undef __riscv_vsadd_vv_i16mf2
 #undef __riscv_vmax_vx_i16mf2
 #undef __riscv_vmin_vx_i16mf2
