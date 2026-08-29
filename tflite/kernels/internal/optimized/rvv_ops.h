@@ -391,6 +391,40 @@ inline void MulAddInt8WithOffset(size_t size, const int8_t* input,
   }
 }
 
+inline void MulAddUint8WithOffsets(size_t size, const uint8_t* input,
+                                   int32_t input_offset,
+                                   const uint8_t* filter,
+                                   int32_t filter_offset,
+                                   int32_t* accumulator) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    vint32m1_t input_value = __riscv_vreinterpret_v_u32m1_i32m1(
+        __riscv_vzext_vf4_u32m1(__riscv_vle8_v_u8mf4(input, vl), vl));
+    vint32m1_t filter_value = __riscv_vreinterpret_v_u32m1_i32m1(
+        __riscv_vzext_vf4_u32m1(__riscv_vle8_v_u8mf4(filter, vl), vl));
+    input_value = __riscv_vadd_vx_i32m1(input_value, input_offset, vl);
+    filter_value = __riscv_vadd_vx_i32m1(filter_value, filter_offset, vl);
+    vint32m1_t acc = __riscv_vle32_v_i32m1(accumulator, vl);
+    acc = __riscv_vmacc_vv_i32m1(acc, input_value, filter_value, vl);
+    __riscv_vse32_v_i32m1(accumulator, acc, vl);
+    input += vl;
+    filter += vl;
+    accumulator += vl;
+    size -= vl;
+  }
+}
+
+inline void CopyInt32(size_t size, const int32_t* input, int32_t* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    __riscv_vse32_v_i32m1(
+        output, __riscv_vle32_v_i32m1(input, vl), vl);
+    input += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
 inline void ScaleBiasClampInt32ToFloat(
     size_t size, const int32_t* accumulator, const float* channel_scale,
     float input_scale, const float* bias, float activation_min,
@@ -1103,6 +1137,27 @@ inline void RequantizeUint8(size_t size, const uint8_t* input,
         __riscv_vzext_vf4_u32m1(__riscv_vle8_v_u8mf4(input, vl), vl));
     value = Requantize(value, input_zero_point, multiplier, shift,
                        output_zero_point, output_min, output_max, vl);
+    const vint16mf2_t narrowed16 =
+        __riscv_vnsra_wx_i16mf2(value, 0, vl);
+    __riscv_vse8_v_i8mf4(
+        reinterpret_cast<int8_t*>(output),
+        __riscv_vnsra_wx_i8mf4(narrowed16, 0, vl), vl);
+    input += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
+inline void RequantizeInt32ToUint8(size_t size, const int32_t* input,
+                                   int32_t multiplier, int shift,
+                                   int32_t output_zero_point,
+                                   int32_t output_min, int32_t output_max,
+                                   uint8_t* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    vint32m1_t value = __riscv_vle32_v_i32m1(input, vl);
+    value = Requantize(value, 0, multiplier, shift, output_zero_point,
+                       output_min, output_max, vl);
     const vint16mf2_t narrowed16 =
         __riscv_vnsra_wx_i16mf2(value, 0, vl);
     __riscv_vse8_v_i8mf4(

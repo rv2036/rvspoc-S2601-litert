@@ -611,6 +611,37 @@ TEST(RvvOpsTest, TensorUtilityKernelsHandleTail) {
     EXPECT_EQ(requantized_i8[i], expected_i8);
   }
 
+  std::array<uint8_t, kTestSize> uint8_lhs;
+  std::array<uint8_t, kTestSize> uint8_rhs;
+  std::array<int32_t, kTestSize> uint8_accumulator;
+  std::array<uint8_t, kTestSize> int32_to_uint8;
+  for (size_t i = 0; i < kTestSize; ++i) {
+    uint8_lhs[i] = static_cast<uint8_t>((i * 41) & 255);
+    uint8_rhs[i] = static_cast<uint8_t>((i * 67 + 3) & 255);
+    uint8_accumulator[i] = static_cast<int32_t>(i * 100 - 1700);
+  }
+  const auto initial_uint8_accumulator = uint8_accumulator;
+  rvv::MulAddUint8WithOffsets(kTestSize, uint8_lhs.data(), -127,
+                              uint8_rhs.data(), -113,
+                              uint8_accumulator.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(uint8_accumulator[i],
+              initial_uint8_accumulator[i] +
+                  (static_cast<int32_t>(uint8_lhs[i]) - 127) *
+                      (static_cast<int32_t>(uint8_rhs[i]) - 113));
+  }
+  rvv::RequantizeInt32ToUint8(
+      kTestSize, uint8_accumulator.data(), kRequantMultiplier, kRequantShift,
+      127, 3, 249, int32_to_uint8.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    int32_t expected = tflite::MultiplyByQuantizedMultiplier(
+                           uint8_accumulator[i], kRequantMultiplier,
+                           kRequantShift) +
+                       127;
+    expected = std::min(249, std::max(3, expected));
+    EXPECT_EQ(int32_to_uint8[i], expected);
+  }
+
   rvv::MultiplyInt16RoundingDivideByPOT(
       kTestSize, lhs_i16.data(), rhs_i16.data(), 7, output_i16.data());
   for (size_t i = 0; i < kTestSize; ++i) {
