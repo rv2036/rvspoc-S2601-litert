@@ -1611,7 +1611,16 @@ inline void AddElementwise(int size, const ArithmeticParams& params,
   TFLITE_DCHECK_GT(params.input2_offset, -256);
   TFLITE_DCHECK_LT(params.input1_offset, 256);
   TFLITE_DCHECK_LT(params.input2_offset, 256);
-#ifdef USE_NEON
+#if defined(__riscv_vector) && !TFLITE_SINGLE_ROUNDING
+  rvv::AddUint8(size, input1_data, input2_data, params.input1_offset,
+                params.input2_offset, params.left_shift,
+                params.input1_multiplier, params.input1_shift,
+                params.input2_multiplier, params.input2_shift,
+                params.output_multiplier, params.output_shift,
+                params.output_offset, params.quantized_activation_min,
+                params.quantized_activation_max, output_data);
+  return;
+#elif defined(USE_NEON)
   const uint8x8_t output_activation_min_vector =
       vdup_n_u8(params.quantized_activation_min);
   const uint8x8_t output_activation_max_vector =
@@ -1707,7 +1716,16 @@ inline void AddScalarBroadcast(int size, const ArithmeticParams& params,
 
   int i = 0;
 
-#ifdef USE_NEON
+#if defined(__riscv_vector) && !TFLITE_SINGLE_ROUNDING
+  rvv::AddScalarUint8(
+      size, input1_data, input2_data, params.input1_offset,
+      params.input2_offset, params.left_shift, params.input1_multiplier,
+      params.input1_shift, params.input2_multiplier, params.input2_shift,
+      params.output_multiplier, params.output_shift, params.output_offset,
+      params.quantized_activation_min, params.quantized_activation_max,
+      output_data);
+  return;
+#elif defined(USE_NEON)
   const int32x4_t left_shift_dup = vdupq_n_s32(params.left_shift);
   const uint8x8_t output_activation_min_vector =
       vdup_n_u8(params.quantized_activation_min);
@@ -2199,7 +2217,14 @@ inline void MulElementwise(int size, const ArithmeticParams& params,
   TFLITE_DCHECK_LT(params.input2_offset, 256);
   TFLITE_DCHECK_GT(params.output_offset, -256);
   TFLITE_DCHECK_LT(params.output_offset, 256);
-#ifdef USE_NEON
+#if defined(__riscv_vector) && !TFLITE_SINGLE_ROUNDING
+  rvv::MulUint8(size, input1_data, input2_data, params.input1_offset,
+                params.input2_offset, params.output_multiplier,
+                params.output_shift, params.output_offset,
+                params.quantized_activation_min,
+                params.quantized_activation_max, output_data);
+  return;
+#elif defined(USE_NEON)
   const auto input1_offset_vector = vdupq_n_s16(params.input1_offset);
   const auto input2_offset_vector = vdupq_n_s16(params.input2_offset);
   const auto output_offset_vector = vdupq_n_s16(params.output_offset);
@@ -2277,7 +2302,14 @@ inline void MulSimpleBroadcast(int size, const ArithmeticParams& params,
   TFLITE_DCHECK_LT(params.input2_offset, 256);
   TFLITE_DCHECK_GT(params.output_offset, -256);
   TFLITE_DCHECK_LT(params.output_offset, 256);
-#ifdef USE_NEON
+#if defined(__riscv_vector) && !TFLITE_SINGLE_ROUNDING
+  rvv::MulScalarUint8(size, broadcast_value, input2_data,
+                      params.input1_offset, params.input2_offset,
+                      params.output_multiplier, params.output_shift,
+                      params.output_offset, params.quantized_activation_min,
+                      params.quantized_activation_max, output_data);
+  return;
+#elif defined(USE_NEON)
   const auto input2_offset_vector = vdupq_n_s16(params.input2_offset);
   const auto output_offset_vector = vdupq_n_s16(params.output_offset);
   const auto output_activation_min_vector =

@@ -1072,6 +1072,137 @@ inline vint32m1_t MultiplyByQuantizedMultiplier(vint32m1_t value,
   return RoundingDivideByPOT(value, right_shift, vl);
 }
 
+inline void StoreUint8FromInt32(uint8_t* output, vint32m1_t value,
+                                size_t vl) {
+  const vint16mf2_t narrowed16 =
+      __riscv_vnsra_wx_i16mf2(value, 0, vl);
+  __riscv_vse8_v_i8mf4(
+      reinterpret_cast<int8_t*>(output),
+      __riscv_vnsra_wx_i8mf4(narrowed16, 0, vl), vl);
+}
+
+inline void AddUint8(size_t size, const uint8_t* input1,
+                     const uint8_t* input2, int32_t input1_offset,
+                     int32_t input2_offset, int left_shift,
+                     int32_t input1_multiplier, int input1_shift,
+                     int32_t input2_multiplier, int input2_shift,
+                     int32_t output_multiplier, int output_shift,
+                     int32_t output_offset, int32_t output_min,
+                     int32_t output_max, uint8_t* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    vint32m1_t lhs = __riscv_vreinterpret_v_u32m1_i32m1(
+        __riscv_vzext_vf4_u32m1(__riscv_vle8_v_u8mf4(input1, vl), vl));
+    vint32m1_t rhs = __riscv_vreinterpret_v_u32m1_i32m1(
+        __riscv_vzext_vf4_u32m1(__riscv_vle8_v_u8mf4(input2, vl), vl));
+    lhs = __riscv_vsll_vx_i32m1(
+        __riscv_vadd_vx_i32m1(lhs, input1_offset, vl), left_shift, vl);
+    rhs = __riscv_vsll_vx_i32m1(
+        __riscv_vadd_vx_i32m1(rhs, input2_offset, vl), left_shift, vl);
+    lhs = MultiplyByQuantizedMultiplier(lhs, input1_multiplier, input1_shift,
+                                        vl);
+    rhs = MultiplyByQuantizedMultiplier(rhs, input2_multiplier, input2_shift,
+                                        vl);
+    vint32m1_t value = MultiplyByQuantizedMultiplier(
+        __riscv_vadd_vv_i32m1(lhs, rhs, vl), output_multiplier, output_shift,
+        vl);
+    value = __riscv_vadd_vx_i32m1(value, output_offset, vl);
+    value = __riscv_vmax_vx_i32m1(value, output_min, vl);
+    value = __riscv_vmin_vx_i32m1(value, output_max, vl);
+    StoreUint8FromInt32(output, value, vl);
+    input1 += vl;
+    input2 += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
+inline void AddScalarUint8(
+    size_t size, uint8_t input1, const uint8_t* input2,
+    int32_t input1_offset, int32_t input2_offset, int left_shift,
+    int32_t input1_multiplier, int input1_shift, int32_t input2_multiplier,
+    int input2_shift, int32_t output_multiplier, int output_shift,
+    int32_t output_offset, int32_t output_min, int32_t output_max,
+    uint8_t* output) {
+  const int32_t lhs_raw =
+      (static_cast<int32_t>(input1) + input1_offset) *
+      (int32_t{1} << left_shift);
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    const vint32m1_t lhs = MultiplyByQuantizedMultiplier(
+        __riscv_vmv_v_x_i32m1(lhs_raw, vl), input1_multiplier, input1_shift,
+        vl);
+    vint32m1_t rhs = __riscv_vreinterpret_v_u32m1_i32m1(
+        __riscv_vzext_vf4_u32m1(__riscv_vle8_v_u8mf4(input2, vl), vl));
+    rhs = __riscv_vsll_vx_i32m1(
+        __riscv_vadd_vx_i32m1(rhs, input2_offset, vl), left_shift, vl);
+    rhs = MultiplyByQuantizedMultiplier(rhs, input2_multiplier, input2_shift,
+                                        vl);
+    vint32m1_t value = MultiplyByQuantizedMultiplier(
+        __riscv_vadd_vv_i32m1(rhs, lhs, vl), output_multiplier, output_shift,
+        vl);
+    value = __riscv_vadd_vx_i32m1(value, output_offset, vl);
+    value = __riscv_vmax_vx_i32m1(value, output_min, vl);
+    value = __riscv_vmin_vx_i32m1(value, output_max, vl);
+    StoreUint8FromInt32(output, value, vl);
+    input2 += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
+inline void MulUint8(size_t size, const uint8_t* input1,
+                     const uint8_t* input2, int32_t input1_offset,
+                     int32_t input2_offset, int32_t output_multiplier,
+                     int output_shift, int32_t output_offset,
+                     int32_t output_min, int32_t output_max, uint8_t* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    vint32m1_t lhs = __riscv_vreinterpret_v_u32m1_i32m1(
+        __riscv_vzext_vf4_u32m1(__riscv_vle8_v_u8mf4(input1, vl), vl));
+    vint32m1_t rhs = __riscv_vreinterpret_v_u32m1_i32m1(
+        __riscv_vzext_vf4_u32m1(__riscv_vle8_v_u8mf4(input2, vl), vl));
+    lhs = __riscv_vadd_vx_i32m1(lhs, input1_offset, vl);
+    rhs = __riscv_vadd_vx_i32m1(rhs, input2_offset, vl);
+    vint32m1_t value = MultiplyByQuantizedMultiplier(
+        __riscv_vmul_vv_i32m1(lhs, rhs, vl), output_multiplier, output_shift,
+        vl);
+    value = __riscv_vadd_vx_i32m1(value, output_offset, vl);
+    value = __riscv_vmax_vx_i32m1(value, output_min, vl);
+    value = __riscv_vmin_vx_i32m1(value, output_max, vl);
+    StoreUint8FromInt32(output, value, vl);
+    input1 += vl;
+    input2 += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
+inline void MulScalarUint8(size_t size, uint8_t input1,
+                           const uint8_t* input2, int32_t input1_offset,
+                           int32_t input2_offset, int32_t output_multiplier,
+                           int output_shift, int32_t output_offset,
+                           int32_t output_min, int32_t output_max,
+                           uint8_t* output) {
+  const int32_t lhs = static_cast<int32_t>(input1) + input1_offset;
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    vint32m1_t rhs = __riscv_vreinterpret_v_u32m1_i32m1(
+        __riscv_vzext_vf4_u32m1(__riscv_vle8_v_u8mf4(input2, vl), vl));
+    rhs = __riscv_vadd_vx_i32m1(rhs, input2_offset, vl);
+    vint32m1_t value = MultiplyByQuantizedMultiplier(
+        __riscv_vmul_vx_i32m1(rhs, lhs, vl), output_multiplier, output_shift,
+        vl);
+    value = __riscv_vadd_vx_i32m1(value, output_offset, vl);
+    value = __riscv_vmax_vx_i32m1(value, output_min, vl);
+    value = __riscv_vmin_vx_i32m1(value, output_max, vl);
+    StoreUint8FromInt32(output, value, vl);
+    input2 += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
 inline void MultiplyInt16RoundingDivideByPOT(size_t size,
                                              const int16_t* input1,
                                              const int16_t* input2,

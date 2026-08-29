@@ -14,6 +14,8 @@ limitations under the License.
 ==============================================================================*/
 #include "tflite/kernels/internal/optimized/rvv_ops.h"
 
+#include "tflite/kernels/internal/common.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -32,6 +34,11 @@ constexpr size_t kTestSize = 37;
 
 float Clamp(float value, float lower, float upper) {
   return std::min(upper, std::max(lower, value));
+}
+
+template <typename T, typename U>
+T Clamp(U value, T lower, T upper) {
+  return std::min(upper, std::max(lower, static_cast<T>(value)));
 }
 
 TEST(RvvOpsTest, ElementwiseKernelsHandleTailAndClamping) {
@@ -80,6 +87,80 @@ TEST(RvvOpsTest, Int32MultiplyHandlesTailAndClamping) {
   rvv::MulInt32(kTestSize, lhs.data(), rhs.data(), -20, 20, output.data());
   for (size_t i = 0; i < kTestSize; ++i) {
     EXPECT_EQ(output[i], std::min(20, std::max(-20, lhs[i] * rhs[i])));
+  }
+}
+
+TEST(RvvOpsTest, QuantizedUint8ArithmeticMatchesScalar) {
+  std::array<uint8_t, kTestSize> lhs;
+  std::array<uint8_t, kTestSize> rhs;
+  std::array<uint8_t, kTestSize> output;
+  for (size_t i = 0; i < kTestSize; ++i) {
+    lhs[i] = static_cast<uint8_t>((i * 43 + 11) & 255);
+    rhs[i] = static_cast<uint8_t>((i * 71 + 29) & 255);
+  }
+  constexpr int32_t kInput1Multiplier = 1879048192;
+  constexpr int kInput1Shift = -2;
+  constexpr int32_t kInput2Multiplier = 1610612736;
+  constexpr int kInput2Shift = -3;
+  constexpr int32_t kOutputMultiplier = 1342177280;
+  constexpr int kOutputShift = -4;
+  constexpr int kInput1Offset = -123;
+  constexpr int kInput2Offset = -117;
+  constexpr int kLeftShift = 2;
+  constexpr int kOutputOffset = 129;
+  constexpr int kOutputMin = 7;
+  constexpr int kOutputMax = 241;
+
+  auto expected_add = [&](uint8_t a, uint8_t b) {
+    const int32_t scaled_a = tflite::MultiplyByQuantizedMultiplier(
+        (static_cast<int32_t>(a) + kInput1Offset) * (1 << kLeftShift),
+        kInput1Multiplier, kInput1Shift);
+    const int32_t scaled_b = tflite::MultiplyByQuantizedMultiplier(
+        (static_cast<int32_t>(b) + kInput2Offset) * (1 << kLeftShift),
+        kInput2Multiplier, kInput2Shift);
+    int32_t value = tflite::MultiplyByQuantizedMultiplier(
+                        scaled_a + scaled_b, kOutputMultiplier, kOutputShift) +
+                    kOutputOffset;
+    return static_cast<uint8_t>(
+        std::min(kOutputMax, std::max(kOutputMin, value)));
+  };
+  rvv::AddUint8(kTestSize, lhs.data(), rhs.data(), kInput1Offset,
+                kInput2Offset, kLeftShift, kInput1Multiplier, kInput1Shift,
+                kInput2Multiplier, kInput2Shift, kOutputMultiplier,
+                kOutputShift, kOutputOffset, kOutputMin, kOutputMax,
+                output.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(output[i], expected_add(lhs[i], rhs[i]));
+  }
+  rvv::AddScalarUint8(
+      kTestSize, lhs[5], rhs.data(), kInput1Offset, kInput2Offset, kLeftShift,
+      kInput1Multiplier, kInput1Shift, kInput2Multiplier, kInput2Shift,
+      kOutputMultiplier, kOutputShift, kOutputOffset, kOutputMin, kOutputMax,
+      output.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(output[i], expected_add(lhs[5], rhs[i]));
+  }
+
+  auto expected_mul = [&](uint8_t a, uint8_t b) {
+    const int32_t product = (static_cast<int32_t>(a) + kInput1Offset) *
+                            (static_cast<int32_t>(b) + kInput2Offset);
+    int32_t value = tflite::MultiplyByQuantizedMultiplier(
+                        product, kOutputMultiplier, kOutputShift) +
+                    kOutputOffset;
+    return static_cast<uint8_t>(
+        std::min(kOutputMax, std::max(kOutputMin, value)));
+  };
+  rvv::MulUint8(kTestSize, lhs.data(), rhs.data(), kInput1Offset,
+                kInput2Offset, kOutputMultiplier, kOutputShift, kOutputOffset,
+                kOutputMin, kOutputMax, output.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(output[i], expected_mul(lhs[i], rhs[i]));
+  }
+  rvv::MulScalarUint8(kTestSize, lhs[9], rhs.data(), kInput1Offset,
+                      kInput2Offset, kOutputMultiplier, kOutputShift,
+                      kOutputOffset, kOutputMin, kOutputMax, output.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(output[i], expected_mul(lhs[9], rhs[i]));
   }
 }
 
@@ -597,22 +678,22 @@ TEST(RvvOpsTest, TensorUtilityKernelsHandleTail) {
   std::array<int8_t, kTestSize> requantized_i8;
   constexpr int32_t kRequantMultiplier = 1879048192;
   constexpr int kRequantShift = -3;
-  rvv::RequantizeInt8(kTestSize, lhs_i8.data(), kRequantMultiplier,
+  rvv::RequantizeInt8(kTestSize, input_i8.data(), kRequantMultiplier,
                       kRequantShift, -7, 113, 0, 255,
                       reinterpret_cast<int8_t*>(requantized_u8.data()));
   rvv::RequantizeUint8(kTestSize,
-                       reinterpret_cast<const uint8_t*>(rhs_i8.data()),
+                       reinterpret_cast<const uint8_t*>(weights_i8.data()),
                        kRequantMultiplier, kRequantShift, 129, -11, -128, 127,
                        reinterpret_cast<uint8_t*>(requantized_i8.data()));
   for (size_t i = 0; i < kTestSize; ++i) {
     int32_t expected_u8 = tflite::MultiplyByQuantizedMultiplier(
-                              static_cast<int32_t>(lhs_i8[i]) + 7,
+                              static_cast<int32_t>(input_i8[i]) + 7,
                               kRequantMultiplier, kRequantShift) +
                           113;
     expected_u8 = std::min(255, std::max(0, expected_u8));
     EXPECT_EQ(requantized_u8[i], expected_u8);
     int32_t expected_i8 = tflite::MultiplyByQuantizedMultiplier(
-                              static_cast<uint8_t>(rhs_i8[i]) - 129,
+                              static_cast<uint8_t>(weights_i8[i]) - 129,
                               kRequantMultiplier, kRequantShift) -
                           11;
     expected_i8 = std::min(127, std::max(-128, expected_i8));
