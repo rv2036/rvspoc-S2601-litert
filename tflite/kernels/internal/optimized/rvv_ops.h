@@ -414,6 +414,27 @@ inline void MulAddUint8WithOffsets(size_t size, const uint8_t* input,
   }
 }
 
+inline void MulAddUint8BroadcastWithOffsets(size_t size, uint8_t input,
+                                            int32_t input_offset,
+                                            const uint8_t* filter,
+                                            int32_t filter_offset,
+                                            int32_t* accumulator) {
+  const int32_t input_value = static_cast<int32_t>(input) + input_offset;
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    vint32m1_t filter_value = __riscv_vreinterpret_v_u32m1_i32m1(
+        __riscv_vzext_vf4_u32m1(__riscv_vle8_v_u8mf4(filter, vl), vl));
+    filter_value = __riscv_vadd_vx_i32m1(filter_value, filter_offset, vl);
+    vint32m1_t acc = __riscv_vle32_v_i32m1(accumulator, vl);
+    acc = __riscv_vadd_vv_i32m1(
+        acc, __riscv_vmul_vx_i32m1(filter_value, input_value, vl), vl);
+    __riscv_vse32_v_i32m1(accumulator, acc, vl);
+    filter += vl;
+    accumulator += vl;
+    size -= vl;
+  }
+}
+
 inline void CopyInt32(size_t size, const int32_t* input, int32_t* output) {
   while (size != 0) {
     const size_t vl = __riscv_vsetvl_e32m1(size);

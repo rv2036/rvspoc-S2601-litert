@@ -630,6 +630,16 @@ TEST(RvvOpsTest, TensorUtilityKernelsHandleTail) {
                   (static_cast<int32_t>(uint8_lhs[i]) - 127) *
                       (static_cast<int32_t>(uint8_rhs[i]) - 113));
   }
+  auto broadcast_accumulator = initial_uint8_accumulator;
+  rvv::MulAddUint8BroadcastWithOffsets(
+      kTestSize, 211, -127, uint8_rhs.data(), -113,
+      broadcast_accumulator.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(broadcast_accumulator[i],
+              initial_uint8_accumulator[i] +
+                  (211 - 127) *
+                      (static_cast<int32_t>(uint8_rhs[i]) - 113));
+  }
   rvv::RequantizeInt32ToUint8(
       kTestSize, uint8_accumulator.data(), kRequantMultiplier, kRequantShift,
       127, 3, 249, int32_to_uint8.data());
