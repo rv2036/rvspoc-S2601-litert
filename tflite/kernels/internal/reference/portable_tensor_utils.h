@@ -491,7 +491,12 @@ void ApplyTanhFloat(const int16_t* input, int32_t n_batch, int32_t n_input,
 
 void CwiseMul(const int16_t* input_1, const int16_t* input_2, int n_batch,
               int n_input, int shift, int16_t* output) {
+#if defined(__riscv_vector)
+  optimized_ops::rvv::MultiplyInt16RoundingDivideByPOT(
+      static_cast<size_t>(n_batch) * n_input, input_1, input_2, shift, output);
+#else
   PortableCwiseMul(input_1, input_2, n_batch, n_input, shift, output);
+#endif
 }
 
 void CwiseMul(const int16_t* input_1, const int16_t* input_2,

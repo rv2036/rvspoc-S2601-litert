@@ -556,6 +556,19 @@ TEST(RvvOpsTest, TensorUtilityKernelsHandleTail) {
   for (size_t i = 0; i < kTestSize; ++i) {
     EXPECT_FLOAT_EQ(output[i], (lhs[i] - mean) * 0.25f);
   }
+
+  rvv::MultiplyInt16RoundingDivideByPOT(
+      kTestSize, lhs_i16.data(), rhs_i16.data(), 7, output_i16.data());
+  for (size_t i = 0; i < kTestSize; ++i) {
+    const int32_t product =
+        static_cast<int32_t>(lhs_i16[i]) * rhs_i16[i];
+    constexpr int32_t kMask = (1 << 7) - 1;
+    const int32_t remainder = product & kMask;
+    const int32_t threshold = (kMask >> 1) + (product < 0 ? 1 : 0);
+    const int32_t expected =
+        (product >> 7) + (remainder > threshold ? 1 : 0);
+    EXPECT_EQ(output_i16[i], static_cast<int16_t>(expected));
+  }
 }
 
 #else

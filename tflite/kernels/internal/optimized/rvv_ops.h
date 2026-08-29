@@ -70,6 +70,8 @@ limitations under the License.
   vfredosum_vs_f32m1_f32m1(seed, values, seed, vl)
 #define __riscv_vmerge_vvm_f32m1(op1, op2, mask, vl) \
   vmerge_vvm_f32m1(mask, op1, op2, vl)
+#define __riscv_vmerge_vvm_i32m1(op1, op2, mask, vl) \
+  vmerge_vvm_i32m1(mask, op1, op2, vl)
 #define __riscv_vmfge_vf_f32m1_b32 vmfge_vf_f32m1_b32
 #define __riscv_vmflt_vf_f32m1_b32 vmflt_vf_f32m1_b32
 #define __riscv_vmfne_vf_f32m1_b32 vmfne_vf_f32m1_b32
@@ -105,6 +107,11 @@ limitations under the License.
 #define __riscv_vmaxu_vx_u8m1 vmaxu_vx_u8m1
 #define __riscv_vminu_vx_u8m1 vminu_vx_u8m1
 #define __riscv_vzext_vf4_u32m1 vzext_vf4_u32m1
+#define __riscv_vwmul_vv_i32m1 vwmul_vv_i32m1
+#define __riscv_vand_vx_i32m1 vand_vx_i32m1
+#define __riscv_vsra_vx_i32m1 vsra_vx_i32m1
+#define __riscv_vmslt_vx_i32m1_b32 vmslt_vx_i32m1_b32
+#define __riscv_vmsgt_vv_i32m1_b32 vmsgt_vv_i32m1_b32
 #define __riscv_vsadd_vv_i16mf2 vsadd_vv_i16mf2
 #define __riscv_vmax_vx_i16mf2 vmax_vx_i16mf2
 #define __riscv_vmin_vx_i16mf2 vmin_vx_i16mf2
@@ -849,6 +856,45 @@ inline void AddSaturatingInt16(size_t size, const int16_t* input1,
   }
 }
 
+inline void MultiplyInt16RoundingDivideByPOT(size_t size,
+                                             const int16_t* input1,
+                                             const int16_t* input2,
+                                             int exponent, int16_t* output) {
+  const int32_t mask =
+      static_cast<int32_t>((uint32_t{1} << exponent) - 1);
+  const int32_t positive_threshold = mask >> 1;
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e16mf2(size);
+    const vint16mf2_t lhs = __riscv_vle16_v_i16mf2(input1, vl);
+    const vint16mf2_t rhs = __riscv_vle16_v_i16mf2(input2, vl);
+    const vint32m1_t product = __riscv_vwmul_vv_i32m1(lhs, rhs, vl);
+    const vbool32_t negative =
+        __riscv_vmslt_vx_i32m1_b32(product, 0, vl);
+    const vint32m1_t positive =
+        __riscv_vmv_v_x_i32m1(positive_threshold, vl);
+    const vint32m1_t negative_value =
+        __riscv_vmv_v_x_i32m1(positive_threshold + 1, vl);
+    const vint32m1_t threshold = __riscv_vmerge_vvm_i32m1(
+        positive, negative_value, negative, vl);
+    const vint32m1_t remainder =
+        __riscv_vand_vx_i32m1(product, mask, vl);
+    const vbool32_t increment =
+        __riscv_vmsgt_vv_i32m1_b32(remainder, threshold, vl);
+    const vint32m1_t quotient =
+        __riscv_vsra_vx_i32m1(product, exponent, vl);
+    const vint32m1_t incremented =
+        __riscv_vadd_vx_i32m1(quotient, 1, vl);
+    const vint32m1_t rounded = __riscv_vmerge_vvm_i32m1(
+        quotient, incremented, increment, vl);
+    __riscv_vse16_v_i16mf2(
+        output, __riscv_vnsra_wx_i16mf2(rounded, 0, vl), vl);
+    input1 += vl;
+    input2 += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
 inline bool IsZeroFloat(size_t size, const float* input) {
   while (size != 0) {
     const size_t vl = __riscv_vsetvl_e32m1(size);
@@ -1146,6 +1192,7 @@ inline void AffineQuantizeInt16(size_t size, const float* input, float scale,
 #undef __riscv_vfredmin_vs_f32m1_f32m1
 #undef __riscv_vfredosum_vs_f32m1_f32m1
 #undef __riscv_vmerge_vvm_f32m1
+#undef __riscv_vmerge_vvm_i32m1
 #undef __riscv_vmfge_vf_f32m1_b32
 #undef __riscv_vmflt_vf_f32m1_b32
 #undef __riscv_vmfne_vf_f32m1_b32
@@ -1178,6 +1225,11 @@ inline void AffineQuantizeInt16(size_t size, const float* input, float scale,
 #undef __riscv_vmaxu_vx_u8m1
 #undef __riscv_vminu_vx_u8m1
 #undef __riscv_vzext_vf4_u32m1
+#undef __riscv_vwmul_vv_i32m1
+#undef __riscv_vand_vx_i32m1
+#undef __riscv_vsra_vx_i32m1
+#undef __riscv_vmslt_vx_i32m1_b32
+#undef __riscv_vmsgt_vv_i32m1_b32
 #undef __riscv_vsadd_vv_i16mf2
 #undef __riscv_vmax_vx_i16mf2
 #undef __riscv_vmin_vx_i16mf2
