@@ -528,6 +528,21 @@ TEST(RvvOpsTest, TensorUtilityKernelsHandleTail) {
   for (size_t i = 0; i < kTestSize; ++i) {
     EXPECT_EQ(output_i16[i], static_cast<int16_t>(32767 ^ lhs_i16[i]));
   }
+
+  float minimum;
+  float maximum;
+  rvv::MinMaxFloat(kTestSize, lhs.data(), false, &minimum, &maximum);
+  EXPECT_FLOAT_EQ(minimum, *std::min_element(lhs.begin(), lhs.end()));
+  EXPECT_FLOAT_EQ(maximum, *std::max_element(lhs.begin(), lhs.end()));
+  std::array<float, 7> rounding_input = {
+      -200.0f, -2.5f, -1.5f, -0.5f, 0.5f, 1.5f, 200.0f};
+  std::array<int8_t, 7> rounding_output;
+  rvv::QuantizeInt8RoundAway(rounding_input.size(), rounding_input.data(),
+                             1.0f, 0, -127, 127,
+                             rounding_output.data());
+  const std::array<int8_t, 7> expected_rounding = {
+      -127, -3, -2, -1, 1, 2, 127};
+  EXPECT_EQ(rounding_output, expected_rounding);
 }
 
 #else

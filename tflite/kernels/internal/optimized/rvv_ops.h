@@ -52,6 +52,7 @@ limitations under the License.
 #define __riscv_vadd_vx_i32m1 vadd_vx_i32m1
 #define __riscv_vfcvt_f_x_v_f32m1 vfcvt_f_x_v_f32m1
 #define __riscv_vfcvt_x_f_v_i32m1 vfcvt_x_f_v_i32m1
+#define __riscv_vfcvt_rtz_x_f_v_i32m1 vfcvt_rtz_x_f_v_i32m1
 #define __riscv_vfmax_vf_f32m1 vfmax_vf_f32m1
 #define __riscv_vfmin_vf_f32m1 vfmin_vf_f32m1
 #define __riscv_vfmacc_vv_f32m1 vfmacc_vv_f32m1
@@ -69,6 +70,7 @@ limitations under the License.
 #define __riscv_vmerge_vvm_f32m1(op1, op2, mask, vl) \
   vmerge_vvm_f32m1(mask, op1, op2, vl)
 #define __riscv_vmfge_vf_f32m1_b32 vmfge_vf_f32m1_b32
+#define __riscv_vmflt_vf_f32m1_b32 vmflt_vf_f32m1_b32
 #define __riscv_vmfne_vf_f32m1_b32 vmfne_vf_f32m1_b32
 #define __riscv_vfirst_m_b32 vfirst_m_b32
 #define __riscv_vmax_vv_i8m1 vmax_vv_i8m1
@@ -663,6 +665,58 @@ inline float SumFloat(size_t size, const float* input) {
   return sum;
 }
 
+inline void MinMaxFloat(size_t size, const float* input, bool include_zero,
+                        float* min_value, float* max_value) {
+  float minimum = include_zero ? 0.0f : input[0];
+  float maximum = include_zero ? 0.0f : input[0];
+  size_t base = include_zero ? 0 : 1;
+  while (base < size) {
+    const size_t vl = __riscv_vsetvl_e32m1(size - base);
+    const vfloat32m1_t values = __riscv_vle32_v_f32m1(input + base, vl);
+    const vfloat32m1_t min_seed = __riscv_vfmv_v_f_f32m1(minimum, vl);
+    const vfloat32m1_t max_seed = __riscv_vfmv_v_f_f32m1(maximum, vl);
+    minimum = __riscv_vfmv_f_s_f32m1_f32(
+        __riscv_vfredmin_vs_f32m1_f32m1(values, min_seed, vl));
+    maximum = __riscv_vfmv_f_s_f32m1_f32(
+        __riscv_vfredmax_vs_f32m1_f32m1(values, max_seed, vl));
+    base += vl;
+  }
+  *min_value = minimum;
+  *max_value = maximum;
+}
+
+inline void QuantizeInt8RoundAway(size_t size, const float* input,
+                                  float inverse_scale, int32_t zero_point,
+                                  int32_t min_value, int32_t max_value,
+                                  int8_t* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e32m1(size);
+    vfloat32m1_t value = __riscv_vle32_v_f32m1(input, vl);
+    value = __riscv_vfmul_vf_f32m1(value, inverse_scale, vl);
+    const vbool32_t negative =
+        __riscv_vmflt_vf_f32m1_b32(value, 0.0f, vl);
+    const vfloat32m1_t positive_half =
+        __riscv_vfmv_v_f_f32m1(0.5f, vl);
+    const vfloat32m1_t negative_half =
+        __riscv_vfmv_v_f_f32m1(-0.5f, vl);
+    const vfloat32m1_t adjustment = __riscv_vmerge_vvm_f32m1(
+        positive_half, negative_half, negative, vl);
+    value = __riscv_vfadd_vv_f32m1(value, adjustment, vl);
+    vint32m1_t quantized = __riscv_vfcvt_rtz_x_f_v_i32m1(value, vl);
+    quantized = __riscv_vadd_vx_i32m1(quantized, zero_point, vl);
+    quantized = __riscv_vmax_vx_i32m1(quantized, min_value, vl);
+    quantized = __riscv_vmin_vx_i32m1(quantized, max_value, vl);
+    const vint16mf2_t narrowed16 =
+        __riscv_vnsra_wx_i16mf2(quantized, 0, vl);
+    const vint8mf4_t narrowed8 =
+        __riscv_vnsra_wx_i8mf4(narrowed16, 0, vl);
+    __riscv_vse8_v_i8mf4(output, narrowed8, vl);
+    input += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
 inline int32_t SumInt8(size_t size, const int8_t* input) {
   int32_t sum = 0;
   while (size != 0) {
@@ -1045,6 +1099,7 @@ inline void AffineQuantizeInt16(size_t size, const float* input, float scale,
 #undef __riscv_vadd_vx_i32m1
 #undef __riscv_vfcvt_f_x_v_f32m1
 #undef __riscv_vfcvt_x_f_v_i32m1
+#undef __riscv_vfcvt_rtz_x_f_v_i32m1
 #undef __riscv_vfmax_vf_f32m1
 #undef __riscv_vfmin_vf_f32m1
 #undef __riscv_vfmacc_vv_f32m1
@@ -1058,6 +1113,7 @@ inline void AffineQuantizeInt16(size_t size, const float* input, float scale,
 #undef __riscv_vfredosum_vs_f32m1_f32m1
 #undef __riscv_vmerge_vvm_f32m1
 #undef __riscv_vmfge_vf_f32m1_b32
+#undef __riscv_vmflt_vf_f32m1_b32
 #undef __riscv_vmfne_vf_f32m1_b32
 #undef __riscv_vfirst_m_b32
 #undef __riscv_vmax_vv_i8m1

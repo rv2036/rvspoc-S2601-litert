@@ -15,6 +15,9 @@ limitations under the License.
 #ifndef TENSORFLOW_LITE_KERNELS_INTERNAL_REFERENCE_PORTABLE_TENSOR_UTILS_H_
 #define TENSORFLOW_LITE_KERNELS_INTERNAL_REFERENCE_PORTABLE_TENSOR_UTILS_H_
 
+#include <cmath>
+#include <cstring>
+
 #include "tflite/kernels/internal/reference/portable_tensor_utils_impl.h"
 
 #if defined(__riscv_vector)
@@ -46,25 +49,83 @@ bool IsZeroVector(const int8_t* vector, int v_size) {
 #endif
 }
 
+void SymmetricQuantizeFloats(const float* values, int size,
+                             int8_t* quantized_values, float min_value,
+                             float max_value, float* scaling_factor);
+
 void SymmetricQuantizeFloats(const float* values, const int size,
                              int8_t* quantized_values, float* min, float* max,
                              float* scaling_factor) {
+#if defined(__riscv_vector)
+  optimized_ops::rvv::MinMaxFloat(size, values, false, min, max);
+  SymmetricQuantizeFloats(values, size, quantized_values, *min, *max,
+                          scaling_factor);
+#else
   PortableSymmetricQuantizeFloats(values, size, quantized_values, min, max,
                                   scaling_factor);
+#endif
 }
 
 void SymmetricQuantizeFloats(const float* values, const int size,
                              int8_t* quantized_values, float min_value,
                              float max_value, float* scaling_factor) {
+#if defined(__riscv_vector)
+  constexpr int32_t kScale = 127;
+  const float range = std::max(std::abs(min_value), std::abs(max_value));
+  if (range == 0.0f) {
+    std::memset(quantized_values, 0, size * sizeof(int8_t));
+    *scaling_factor = 1.0f;
+    return;
+  }
+  *scaling_factor = range / kScale;
+  optimized_ops::rvv::QuantizeInt8RoundAway(
+      size, values, kScale / range, 0, -kScale, kScale, quantized_values);
+#else
   PortableSymmetricQuantizeFloats(values, size, quantized_values, min_value,
                                   max_value, scaling_factor);
+#endif
 }
 
 void AsymmetricQuantizeFloats(const float* values, const int size,
                               int8_t* quantized_values, float* scaling_factor,
                               int32_t* offset) {
+#if defined(__riscv_vector)
+  constexpr int32_t kMinScale = -128;
+  constexpr int32_t kMaxScale = 127;
+  float rmin;
+  float rmax;
+  optimized_ops::rvv::MinMaxFloat(size, values, true, &rmin, &rmax);
+  if (rmin == rmax) {
+    std::memset(quantized_values, 0, size * sizeof(int8_t));
+    *scaling_factor = 1.0f;
+    *offset = 0;
+    return;
+  }
+  const double scale = (static_cast<double>(rmax) - rmin) /
+                       (kMaxScale - kMinScale);
+  const double zero_point_from_min = kMinScale - rmin / scale;
+  const double zero_point_from_max = kMaxScale - rmax / scale;
+  const double min_error = std::abs(static_cast<double>(kMinScale)) +
+                           std::abs(rmin / scale);
+  const double max_error = std::abs(static_cast<double>(kMaxScale)) +
+                           std::abs(rmax / scale);
+  const double zero_point =
+      min_error < max_error ? zero_point_from_min : zero_point_from_max;
+  if (zero_point <= kMinScale) {
+    *offset = kMinScale;
+  } else if (zero_point >= kMaxScale) {
+    *offset = kMaxScale;
+  } else {
+    *offset = static_cast<int8_t>(std::round(zero_point));
+  }
+  *scaling_factor = static_cast<float>(scale);
+  optimized_ops::rvv::QuantizeInt8RoundAway(
+      size, values, 1.0f / *scaling_factor, *offset, kMinScale, kMaxScale,
+      quantized_values);
+#else
   PortableAsymmetricQuantizeFloats(values, size, quantized_values,
                                    scaling_factor, offset);
+#endif
 }
 
 void MatrixBatchVectorMultiplyAccumulate(const float* matrix, int m_rows,
