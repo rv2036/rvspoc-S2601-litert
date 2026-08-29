@@ -115,6 +115,7 @@ limitations under the License.
 #define __riscv_vzext_vf4_u32m1 vzext_vf4_u32m1
 #define __riscv_vsrl_vx_u8mf4 vsrl_vx_u8mf4
 #define __riscv_vand_vx_u8mf4 vand_vx_u8mf4
+#define __riscv_vxor_vx_u8m1 vxor_vx_u8m1
 #define __riscv_vwmul_vv_i32m1 vwmul_vv_i32m1
 #define __riscv_vand_vx_i32m1 vand_vx_i32m1
 #define __riscv_vsra_vx_i32m1 vsra_vx_i32m1
@@ -172,6 +173,32 @@ inline void LookupTableUint8(size_t size, const uint8_t* input,
     output += vl;
     size -= vl;
   }
+}
+
+inline void XorUint8(size_t size, const uint8_t* input, uint8_t mask,
+                     uint8_t* output) {
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e8m1(size);
+    const vuint8m1_t value = __riscv_vxor_vx_u8m1(
+        __riscv_vle8_v_u8m1(input, vl), mask, vl);
+    __riscv_vse8_v_u8m1(output, value, vl);
+    input += vl;
+    output += vl;
+    size -= vl;
+  }
+}
+
+inline uint8_t MaxXorUint8(size_t size, const uint8_t* input, uint8_t mask) {
+  vuint8m1_t seed = __riscv_vmv_v_x_u8m1(0, 1);
+  while (size != 0) {
+    const size_t vl = __riscv_vsetvl_e8m1(size);
+    const vuint8m1_t value = __riscv_vxor_vx_u8m1(
+        __riscv_vle8_v_u8m1(input, vl), mask, vl);
+    seed = __riscv_vredmaxu_vs_u8m1_u8m1(value, seed, vl);
+    input += vl;
+    size -= vl;
+  }
+  return __riscv_vmv_x_s_u8m1_u8(seed);
 }
 
 inline size_t ArgMinFloat(size_t size, const float* input) {

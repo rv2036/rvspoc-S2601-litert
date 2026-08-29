@@ -446,7 +446,57 @@ inline void ShuffledFullyConnectedWorkerImpl(
     const int8_t* shuffled_weights_data, int batches, int output_depth,
     int output_stride, int accum_depth, const int32_t* bias_data,
     int32_t output_multiplier, int output_shift, int16_t* output_data) {
-#if defined USE_NEON
+#if defined(__riscv_vector)
+  const int8_t* weights = shuffled_weights_data;
+  const int8_t* input =
+      reinterpret_cast<const int8_t*>(shuffled_input_workspace_data);
+  if (batches == 1) {
+    for (int c = 0; c < output_depth; c += 4) {
+      int32_t accumulator[4] = {};
+      for (int d = 0; d < accum_depth; d += 16) {
+        for (int row = 0; row < 4; ++row) {
+          accumulator[row] +=
+              rvv::DotProductInt8(16, weights + row * 16, input + d);
+        }
+        weights += 64;
+      }
+      for (int row = 0; row < 4; ++row) {
+        int32_t value = MultiplyByQuantizedMultiplier(
+            accumulator[row] + bias_data[c + row], output_multiplier,
+            output_shift);
+        value = std::min(32767, std::max(-32768, value));
+        output_data[c + row] = static_cast<int16_t>(value);
+      }
+    }
+  } else if (batches == 4) {
+    for (int c = 0; c < output_depth; c += 4) {
+      const int8_t* input_block = input;
+      int32_t accumulator[4][4] = {};
+      for (int d = 0; d < accum_depth; d += 16) {
+        for (int row = 0; row < 4; ++row) {
+          for (int batch = 0; batch < 4; ++batch) {
+            accumulator[row][batch] += rvv::DotProductInt8(
+                16, weights + row * 16, input_block + batch * 16);
+          }
+        }
+        input_block += 64;
+        weights += 64;
+      }
+      for (int row = 0; row < 4; ++row) {
+        for (int batch = 0; batch < 4; ++batch) {
+          int32_t value = MultiplyByQuantizedMultiplier(
+              accumulator[row][batch] + bias_data[c + row],
+              output_multiplier, output_shift);
+          value = std::min(32767, std::max(-32768, value));
+          output_data[batch * output_stride + c + row] =
+              static_cast<int16_t>(value);
+        }
+      }
+    }
+  } else {
+    TFLITE_DCHECK(false);
+  }
+#elif defined USE_NEON
   const int8_t* shuffled_weights_ptr = shuffled_weights_data;
   if (batches == 1) {
     const int right_shift = output_shift > 0 ? 0 : -output_shift;
@@ -794,7 +844,10 @@ inline void ShuffledFullyConnected(
 
   // Shuffling and xoring of input activations into the workspace buffer
   if (batches == 1) {
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+    rvv::XorUint8(accum_depth, input_data, 0x80,
+                  shuffled_input_workspace_data);
+#elif defined(USE_NEON)
     const uint8x16_t signbit = vdupq_n_u8(0x80);
     for (int i = 0; i < accum_depth; i += 16) {
       uint8x16_t val = vld1q_u8(input_data + i);
@@ -809,7 +862,15 @@ inline void ShuffledFullyConnected(
   } else if (batches == 4) {
     uint8_t* shuffled_input_workspace_ptr = shuffled_input_workspace_data;
     int c = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+    for (c = 0; c < accum_depth; c += 16) {
+      for (int batch = 0; batch < 4; ++batch) {
+        rvv::XorUint8(16, input_data + batch * accum_depth + c, 0x80,
+                      shuffled_input_workspace_ptr);
+        shuffled_input_workspace_ptr += 16;
+      }
+    }
+#elif defined(USE_NEON)
     const uint8x16_t signbit = vdupq_n_u8(0x80);
     for (c = 0; c < accum_depth; c += 16) {
       const uint8_t* src_data_ptr = input_data + c;
@@ -3693,6 +3754,9 @@ inline void PopulateSoftmaxUInt8LookupTable(SoftmaxParams* data,
 }
 
 inline int FindMaxValue(int size, const uint8_t* input_data, uint8_t offset) {
+#if defined(__riscv_vector)
+  return rvv::MaxXorUint8(size, input_data, offset);
+#else
   int32_t max_val = std::numeric_limits<uint8_t>::min();
   int j = 0;
 #ifdef TFLITE_SOFTMAX_USE_UINT16_LUT
@@ -3710,6 +3774,7 @@ inline int FindMaxValue(int size, const uint8_t* input_data, uint8_t offset) {
     max_val = std::max(max_val, static_cast<int32_t>(input_data[j] ^ offset));
   }
   return max_val;
+#endif
 }
 
 #ifdef USE_NEON

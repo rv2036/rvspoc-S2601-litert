@@ -382,6 +382,14 @@ TEST(RvvOpsTest, LookupTableHandlesTailAndFullIndexRange) {
   for (size_t i = 0; i < kTestSize; ++i) {
     EXPECT_EQ(output[i], table[input[i]]);
   }
+  rvv::XorUint8(kTestSize, input.data(), 0x80, output.data());
+  uint8_t expected_max = 0;
+  for (size_t i = 0; i < kTestSize; ++i) {
+    EXPECT_EQ(output[i], static_cast<uint8_t>(input[i] ^ 0x80));
+    expected_max =
+        std::max(expected_max, static_cast<uint8_t>(input[i] ^ 0x80));
+  }
+  EXPECT_EQ(rvv::MaxXorUint8(kTestSize, input.data(), 0x80), expected_max);
 }
 
 TEST(RvvOpsTest, AffineQuantizeHandlesTailAndSaturation) {
