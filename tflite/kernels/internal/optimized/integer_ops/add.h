@@ -45,33 +45,13 @@ inline void AddElementwiseInt8(int size, const ArithmeticParams& params,
   TFLITE_DCHECK_LT(params.input2_offset, 256);
 
 #if defined(__riscv_vector)
-  constexpr int kTranche = 256;
-  int32_t input1[kTranche];
-  int32_t input2[kTranche];
-  while (i < size) {
-    const int count = std::min(kTranche, size - i);
-    optimized_ops::rvv::WidenInt8ToInt32(
-        count, input1_data + i, params.input1_offset, input1);
-    optimized_ops::rvv::WidenInt8ToInt32(
-        count, input2_data + i, params.input2_offset, input2);
-    for (int j = 0; j < count; ++j) {
-      const int32 shifted1 = input1[j] * (1 << params.left_shift);
-      const int32 shifted2 = input2[j] * (1 << params.left_shift);
-      const int32 scaled1 = MultiplyByQuantizedMultiplierSmallerThanOneExp(
-          shifted1, params.input1_multiplier, params.input1_shift);
-      const int32 scaled2 = MultiplyByQuantizedMultiplierSmallerThanOneExp(
-          shifted2, params.input2_multiplier, params.input2_shift);
-      const int32 raw_output =
-          MultiplyByQuantizedMultiplierSmallerThanOneExp(
-              scaled1 + scaled2, params.output_multiplier,
-              params.output_shift) +
-          params.output_offset;
-      output_data[i + j] = static_cast<int8>(std::min(
-          params.quantized_activation_max,
-          std::max(params.quantized_activation_min, raw_output)));
-    }
-    i += count;
-  }
+  optimized_ops::rvv::AddInt8(
+      size, input1_data, input2_data, params.input1_offset,
+      params.input2_offset, params.left_shift, params.input1_multiplier,
+      params.input1_shift, params.input2_multiplier, params.input2_shift,
+      params.output_multiplier, params.output_shift, params.output_offset,
+      params.quantized_activation_min, params.quantized_activation_max,
+      output_data);
   return;
 #elif defined(USE_NEON)
   const int8x16_t output_activation_min_vector =
@@ -401,34 +381,13 @@ inline void AddScalarBroadcast(int size, const ArithmeticParams& params,
   int i = 0;
 
 #if defined(__riscv_vector)
-  const int32 input1_val = params.input1_offset + input1_data;
-  const int32 shifted_input1_val = input1_val * (1 << params.left_shift);
-  const int32 scaled_input1_val =
-      MultiplyByQuantizedMultiplierSmallerThanOneExp(
-          shifted_input1_val, params.input1_multiplier, params.input1_shift);
-  constexpr int kTranche = 256;
-  int32_t input2[kTranche];
-  while (i < size) {
-    const int count = std::min(kTranche, size - i);
-    optimized_ops::rvv::WidenInt8ToInt32(
-        count, input2_data + i, params.input2_offset, input2);
-    for (int j = 0; j < count; ++j) {
-      const int32 shifted_input2_val = input2[j] * (1 << params.left_shift);
-      const int32 scaled_input2_val =
-          MultiplyByQuantizedMultiplierSmallerThanOneExp(
-              shifted_input2_val, params.input2_multiplier,
-              params.input2_shift);
-      const int32 raw_output =
-          MultiplyByQuantizedMultiplierSmallerThanOneExp(
-              scaled_input1_val + scaled_input2_val,
-              params.output_multiplier, params.output_shift) +
-          params.output_offset;
-      output_data[i + j] = static_cast<int8>(std::min(
-          params.quantized_activation_max,
-          std::max(params.quantized_activation_min, raw_output)));
-    }
-    i += count;
-  }
+  optimized_ops::rvv::AddScalarInt8(
+      size, input1_data, input2_data, params.input1_offset,
+      params.input2_offset, params.left_shift, params.input1_multiplier,
+      params.input1_shift, params.input2_multiplier, params.input2_shift,
+      params.output_multiplier, params.output_shift, params.output_offset,
+      params.quantized_activation_min, params.quantized_activation_max,
+      output_data);
   return;
 #elif defined(USE_NEON)
   const int32x4_t left_shift_dup = vdupq_n_s32(params.left_shift);

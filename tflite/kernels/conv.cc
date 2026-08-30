@@ -768,7 +768,8 @@ void EvalQuantized(TfLiteContext* context, TfLiteNode* node,
           GetTensorData<int32_t>(bias), GetTensorShape(output),
           GetTensorData<uint8_t>(output), GetTensorShape(im2col),
           GetTensorData<uint8_t>(im2col),
-          CpuBackendContext::GetFromContext(context));
+          CpuBackendContext::GetFromContext(context),
+          IsConstantTensor(filter));
       break;
     }
   }
@@ -855,7 +856,8 @@ void EvalQuantizedPerChannel(TfLiteContext* context, TfLiteNode* node,
               GetTensorShape(bias), GetTensorData<int32>(bias),
               GetTensorShape(output), GetTensorData<int8>(output),
               GetTensorShape(im2col), GetTensorData<int8>(im2col),
-              CpuBackendContext::GetFromContext(context));
+              CpuBackendContext::GetFromContext(context),
+              IsConstantTensor(filter));
           break;
         }
         default: {
@@ -935,7 +937,8 @@ void EvalQuantizedPerChannel16x8(TfLiteContext* context, TfLiteNode* node,
           GetTensorShape(bias), GetTensorData<int32_t>(bias),
           GetTensorShape(output), GetTensorData<int16_t>(output),
           GetTensorShape(im2col), GetTensorData<int16_t>(im2col),
-          CpuBackendContext::GetFromContext(context));
+          CpuBackendContext::GetFromContext(context),
+          IsConstantTensor(filter));
     }
   } else {
     TFLITE_DCHECK(!has_non_zero_point);
@@ -1018,7 +1021,8 @@ void EvalFloat(TfLiteContext* context, TfLiteNode* node,
                           GetTensorData<float>(bias), GetTensorShape(output),
                           GetTensorData<float>(output), GetTensorShape(im2col),
                           GetTensorData<float>(im2col),
-                          CpuBackendContext::GetFromContext(context));
+                          CpuBackendContext::GetFromContext(context),
+                          IsConstantTensor(filter));
       break;
     }
     case kMultithreadOptimized: {

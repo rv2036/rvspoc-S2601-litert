@@ -1823,6 +1823,179 @@ inline void DepthwiseConvGeneral(
 
 }  // namespace depthwise_conv
 
+#if defined(__riscv_vector)
+#if defined(__clang__) && __clang_major__ < 17
+#define TFLITE_DW_RVV_VSETVL_E32M1 vsetvl_e32m1
+#define TFLITE_DW_RVV_VSETVLMAX_E32M1 vsetvlmax_e32m1
+#define TFLITE_DW_RVV_VLE8_I8MF4 vle8_v_i8mf4
+#define TFLITE_DW_RVV_VLE32_I32M1 vle32_v_i32m1
+#define TFLITE_DW_RVV_VSE32_I32M1 vse32_v_i32m1
+#define TFLITE_DW_RVV_VSEXT_VF2_I16MF2 vsext_vf2_i16mf2
+#define TFLITE_DW_RVV_VSEXT_VF4_I32M1 vsext_vf4_i32m1
+#define TFLITE_DW_RVV_VADD_VX_I16MF2 vadd_vx_i16mf2
+#define TFLITE_DW_RVV_VADD_VX_I32M1 vadd_vx_i32m1
+#define TFLITE_DW_RVV_VMACC_VV_I32M1 vmacc_vv_i32m1
+#define TFLITE_DW_RVV_VWMACC_VV_I32M1 vwmacc_vv_i32m1
+#define TFLITE_DW_RVV_VMV_V_X_I32M1 vmv_v_x_i32m1
+#else
+#define TFLITE_DW_RVV_VSETVL_E32M1 __riscv_vsetvl_e32m1
+#define TFLITE_DW_RVV_VSETVLMAX_E32M1 __riscv_vsetvlmax_e32m1
+#define TFLITE_DW_RVV_VLE8_I8MF4 __riscv_vle8_v_i8mf4
+#define TFLITE_DW_RVV_VLE32_I32M1 __riscv_vle32_v_i32m1
+#define TFLITE_DW_RVV_VSE32_I32M1 __riscv_vse32_v_i32m1
+#define TFLITE_DW_RVV_VSEXT_VF2_I16MF2 __riscv_vsext_vf2_i16mf2
+#define TFLITE_DW_RVV_VSEXT_VF4_I32M1 __riscv_vsext_vf4_i32m1
+#define TFLITE_DW_RVV_VADD_VX_I16MF2 __riscv_vadd_vx_i16mf2
+#define TFLITE_DW_RVV_VADD_VX_I32M1 __riscv_vadd_vx_i32m1
+#define TFLITE_DW_RVV_VMACC_VV_I32M1 __riscv_vmacc_vv_i32m1
+#define TFLITE_DW_RVV_VWMACC_VV_I32M1 __riscv_vwmacc_vv_i32m1
+#define TFLITE_DW_RVV_VMV_V_X_I32M1 __riscv_vmv_v_x_i32m1
+#endif
+
+inline void RvvDepthwiseConvPerChannelMultiplierOne(
+    const DepthwiseParams& params, const int32_t* output_multiplier,
+    const int32_t* output_shift, const RuntimeShape& input_shape,
+    const int8_t* input_data, const RuntimeShape& filter_shape,
+    const int8_t* filter_data, const int32_t* bias_data,
+    const RuntimeShape& output_shape, int8_t* output_data, int thread_start,
+    int thread_end, int thread_dim) {
+  const int batches = output_shape.Dims(0);
+  const int output_height = output_shape.Dims(1);
+  const int output_width = output_shape.Dims(2);
+  const int depth = output_shape.Dims(3);
+  const int input_height = input_shape.Dims(1);
+  const int input_width = input_shape.Dims(2);
+  const int filter_height = filter_shape.Dims(1);
+  const int filter_width = filter_shape.Dims(2);
+  int batch_start = 0;
+  int batch_end = batches;
+  int row_start = 0;
+  int row_end = output_height;
+  if (thread_dim == 0) {
+    batch_start = thread_start;
+    batch_end = thread_end;
+  } else {
+    row_start = thread_start;
+    row_end = thread_end;
+  }
+
+  const size_t vlmax = TFLITE_DW_RVV_VSETVLMAX_E32M1();
+  constexpr int kPixelBlock = 4;
+  std::vector<int32_t> scratch(kPixelBlock * vlmax);
+  for (int b = batch_start; b < batch_end; ++b) {
+    for (int out_y = row_start; out_y < row_end; ++out_y) {
+      const int in_y_origin =
+          out_y * params.stride_height - params.padding_values.height;
+      for (int out_x_base = 0; out_x_base < output_width;
+           out_x_base += kPixelBlock) {
+        const int pixel_count =
+            std::min(kPixelBlock, output_width - out_x_base);
+        for (int channel = 0; channel < depth;) {
+          const size_t vl = TFLITE_DW_RVV_VSETVL_E32M1(depth - channel);
+          const vint32m1_t initial =
+              bias_data ? TFLITE_DW_RVV_VLE32_I32M1(bias_data + channel, vl)
+                        : TFLITE_DW_RVV_VMV_V_X_I32M1(0, vl);
+          vint32m1_t acc0 = initial;
+          vint32m1_t acc1 = initial;
+          vint32m1_t acc2 = initial;
+          vint32m1_t acc3 = initial;
+          for (int filter_y = 0; filter_y < filter_height; ++filter_y) {
+            const int in_y =
+                in_y_origin + filter_y * params.dilation_height_factor;
+            if (in_y < 0 || in_y >= input_height) continue;
+            for (int filter_x = 0; filter_x < filter_width; ++filter_x) {
+              const vint16mf2_t filter = TFLITE_DW_RVV_VSEXT_VF2_I16MF2(
+                  TFLITE_DW_RVV_VLE8_I8MF4(
+                      filter_data +
+                          (filter_y * filter_width + filter_x) * depth +
+                          channel,
+                      vl),
+                  vl);
+              for (int pixel = 0; pixel < pixel_count; ++pixel) {
+                const int out_x = out_x_base + pixel;
+                const int in_x =
+                    out_x * params.stride_width - params.padding_values.width +
+                    filter_x * params.dilation_width_factor;
+                if (in_x < 0 || in_x >= input_width) continue;
+                vint16mf2_t input = TFLITE_DW_RVV_VSEXT_VF2_I16MF2(
+                    TFLITE_DW_RVV_VLE8_I8MF4(
+                        input_data +
+                            ((b * input_height + in_y) * input_width + in_x) *
+                                depth +
+                            channel,
+                        vl),
+                    vl);
+                input = TFLITE_DW_RVV_VADD_VX_I16MF2(
+                    input, params.input_offset, vl);
+                switch (pixel) {
+                  case 0:
+                    acc0 = TFLITE_DW_RVV_VWMACC_VV_I32M1(acc0, input, filter,
+                                                          vl);
+                    break;
+                  case 1:
+                    acc1 = TFLITE_DW_RVV_VWMACC_VV_I32M1(acc1, input, filter,
+                                                          vl);
+                    break;
+                  case 2:
+                    acc2 = TFLITE_DW_RVV_VWMACC_VV_I32M1(acc2, input, filter,
+                                                          vl);
+                    break;
+                  default:
+                    acc3 = TFLITE_DW_RVV_VWMACC_VV_I32M1(acc3, input, filter,
+                                                          vl);
+                    break;
+                }
+              }
+            }
+          }
+          TFLITE_DW_RVV_VSE32_I32M1(scratch.data() + 0 * vlmax, acc0, vl);
+          if (pixel_count > 1) {
+            TFLITE_DW_RVV_VSE32_I32M1(scratch.data() + 1 * vlmax, acc1, vl);
+          }
+          if (pixel_count > 2) {
+            TFLITE_DW_RVV_VSE32_I32M1(scratch.data() + 2 * vlmax, acc2, vl);
+          }
+          if (pixel_count > 3) {
+            TFLITE_DW_RVV_VSE32_I32M1(scratch.data() + 3 * vlmax, acc3, vl);
+          }
+          for (size_t lane = 0; lane < vl; ++lane) {
+            const int c = channel + lane;
+            for (int pixel = 0; pixel < pixel_count; ++pixel) {
+              int32_t value = MultiplyByQuantizedMultiplier(
+                  scratch[pixel * vlmax + lane], output_multiplier[c],
+                  output_shift[c]);
+              value += params.output_offset;
+              value = std::max<int32_t>(params.quantized_activation_min,
+                                        std::min<int32_t>(
+                                            params.quantized_activation_max,
+                                            value));
+              output_data[((b * output_height + out_y) * output_width +
+                           out_x_base + pixel) *
+                              depth +
+                          c] = static_cast<int8_t>(value);
+            }
+          }
+          channel += vl;
+        }
+      }
+    }
+  }
+}
+
+#undef TFLITE_DW_RVV_VSETVL_E32M1
+#undef TFLITE_DW_RVV_VSETVLMAX_E32M1
+#undef TFLITE_DW_RVV_VLE8_I8MF4
+#undef TFLITE_DW_RVV_VLE32_I32M1
+#undef TFLITE_DW_RVV_VSE32_I32M1
+#undef TFLITE_DW_RVV_VSEXT_VF2_I16MF2
+#undef TFLITE_DW_RVV_VSEXT_VF4_I32M1
+#undef TFLITE_DW_RVV_VADD_VX_I16MF2
+#undef TFLITE_DW_RVV_VADD_VX_I32M1
+#undef TFLITE_DW_RVV_VMACC_VV_I32M1
+#undef TFLITE_DW_RVV_VWMACC_VV_I32M1
+#undef TFLITE_DW_RVV_VMV_V_X_I32M1
+#endif
+
 template <DepthwiseConvOutputRounding kOutputRounding>
 inline void DepthwiseConvWithRounding(
     const DepthwiseParams& params, const int32_t* output_multiplier,

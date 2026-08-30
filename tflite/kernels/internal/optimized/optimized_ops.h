@@ -982,7 +982,8 @@ inline void Conv(const ConvParams& params, const RuntimeShape& input_shape,
                  const float* filter_data, const RuntimeShape& bias_shape,
                  const float* bias_data, const RuntimeShape& output_shape,
                  float* output_data, const RuntimeShape& im2col_shape,
-                 float* im2col_data, CpuBackendContext* cpu_backend_context) {
+                 float* im2col_data, CpuBackendContext* cpu_backend_context,
+                 bool filter_cacheable = false) {
   const int stride_width = params.stride_width;
   const int stride_height = params.stride_height;
   const int dilation_width_factor = params.dilation_width_factor;
@@ -1054,6 +1055,8 @@ inline void Conv(const ConvParams& params, const RuntimeShape& input_shape,
   lhs_params.order = cpu_backend_gemm::Order::kRowMajor;
   lhs_params.rows = n;
   lhs_params.cols = k;
+  lhs_params.cache_policy =
+      cpu_backend_gemm::DefaultCachePolicy(filter_cacheable);
   cpu_backend_gemm::MatrixParams<float> rhs_params;
   rhs_params.order = cpu_backend_gemm::Order::kColMajor;
   rhs_params.rows = k;
@@ -1280,7 +1283,8 @@ inline void Conv(const ConvParams& params, const RuntimeShape& input_shape,
                  const uint8_t* filter_data, const RuntimeShape& bias_shape,
                  const int32_t* bias_data, const RuntimeShape& output_shape,
                  uint8_t* output_data, const RuntimeShape& im2col_shape,
-                 uint8_t* im2col_data, CpuBackendContext* cpu_backend_context) {
+                 uint8_t* im2col_data, CpuBackendContext* cpu_backend_context,
+                 bool filter_cacheable = false) {
   ruy::profiler::ScopeLabel label("Conv/8bit");
 
   const int stride_width = params.stride_width;
@@ -1358,6 +1362,8 @@ inline void Conv(const ConvParams& params, const RuntimeShape& input_shape,
   lhs_params.cols = filter_cols;
   lhs_params.order = cpu_backend_gemm::Order::kRowMajor;
   lhs_params.zero_point = -filter_offset;
+  lhs_params.cache_policy =
+      cpu_backend_gemm::DefaultCachePolicy(filter_cacheable);
   cpu_backend_gemm::MatrixParams<uint8_t> rhs_params;
   rhs_params.rows = gemm_input_rows;
   rhs_params.cols = gemm_input_cols;
@@ -5537,11 +5543,10 @@ inline void Quantize(const int32_t* multiplier, const int32_t* shift,
   int c = 0;
 
 #if defined(__riscv_vector)
-  for (; c < channel_size; ++c) {
-    rvv::RequantizePerChannelInt32ToInt8(
-        rows, channel_size, scratch + c, multiplier[c], shift[c], output_zp,
-        output_min, output_max, output + c);
-  }
+  rvv::RequantizePerChannelContiguousInt32ToInt8(
+      channel_size, rows, scratch, multiplier, shift, output_zp, output_min,
+      output_max, output);
+  c = channel_size;
 #endif
 #ifdef USE_NEON
   using gemmlowp::RoundingDivideByPOT;
