@@ -472,23 +472,23 @@ inline void MulAddInt8WithOffsetMulti(
     int32_t* accumulator, ptrdiff_t accumulator_pixel_stride) {
   size_t channel = 0;
   while (channel < depth) {
-    const size_t vl = __riscv_vsetvl_e32m1(depth - channel);
-    const vint16mf2_t filter_value = __riscv_vsext_vf2_i16mf2(
-        __riscv_vle8_v_i8mf4(filter + channel, vl), vl);
+    const size_t vl = __riscv_vsetvl_e32m2(depth - channel);
+    const vint16m1_t filter_value = __riscv_vsext_vf2_i16m1(
+        __riscv_vle8_v_i8mf2(filter + channel, vl), vl);
     for (int pixel = 0; pixel < num_pixels; ++pixel) {
-      vint16mf2_t input_value = __riscv_vsext_vf2_i16mf2(
-          __riscv_vle8_v_i8mf4(
+      vint16m1_t input_value = __riscv_vsext_vf2_i16m1(
+          __riscv_vle8_v_i8mf2(
               input + pixel * input_pixel_stride + channel, vl),
           vl);
       input_value =
-          __riscv_vadd_vx_i16mf2(input_value, input_offset, vl);
+          __riscv_vadd_vx_i16m1(input_value, input_offset, vl);
       int32_t* pixel_accumulator =
           accumulator + pixel * accumulator_pixel_stride + channel;
-      vint32m1_t acc =
-          __riscv_vle32_v_i32m1(pixel_accumulator, vl);
+      vint32m2_t acc =
+          __riscv_vle32_v_i32m2(pixel_accumulator, vl);
       acc =
-          __riscv_vwmacc_vv_i32m1(acc, input_value, filter_value, vl);
-      __riscv_vse32_v_i32m1(pixel_accumulator, acc, vl);
+          __riscv_vwmacc_vv_i32m2(acc, input_value, filter_value, vl);
+      __riscv_vse32_v_i32m2(pixel_accumulator, acc, vl);
     }
     channel += vl;
   }

@@ -1430,6 +1430,14 @@ struct QuantizedDepthwiseConvKernel<true, 0, 1> {
                   int input_ptr_increment, const int8_t* filter_ptr,
                   int32_t* acc_buffer_ptr) {
     TFLITE_DCHECK_EQ(depth_multiplier, 1);
+    // Reuse each filter vector across adjacent pixels. The multi-pixel helper
+    // keeps the same LMUL=2 channel width as the single-pixel path.
+    if (num_output_pixels >= 2) {
+      optimized_ops::rvv::MulAddInt8WithOffsetMulti(
+          input_depth, num_output_pixels, input_ptr, input_offset,
+          input_ptr_increment, filter_ptr, acc_buffer_ptr, input_depth);
+      return;
+    }
     for (int outp = 0; outp < num_output_pixels; ++outp) {
       optimized_ops::rvv::MulAddInt8WithOffset(
           input_depth, input_ptr, input_offset, filter_ptr, acc_buffer_ptr);
