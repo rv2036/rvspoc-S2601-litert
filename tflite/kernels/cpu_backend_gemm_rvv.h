@@ -736,6 +736,17 @@ using Int8PerRowGemmParams =
     GemmParams<int32_t, int8_t,
                QuantizationFlavor::kIntegerWithPerRowMultiplier>;
 
+inline vint32m1_t RvvFinalizeInt8PerRowGemm(
+    vint32m1_t value, vint32m1_t multiplier, vint32m1_t shift,
+    const MatrixParams<int8_t>& dst_params,
+    const Int8PerRowGemmParams& params, size_t vl) {
+  value = optimized_ops::rvv::MultiplyByQuantizedMultiplier(
+      value, multiplier, shift, vl);
+  value = TFLITE_RVV_VADD_VX_I32M1(value, dst_params.zero_point, vl);
+  value = TFLITE_RVV_VMAX_VX_I32M1(value, params.clamp_min, vl);
+  return TFLITE_RVV_VMIN_VX_I32M1(value, params.clamp_max, vl);
+}
+
 inline vint32m1_t RvvLoadStridedInt8AsInt32(const int8_t* data,
                                             ptrdiff_t stride,
                                             int32_t zero_point, size_t vl) {
@@ -752,8 +763,7 @@ inline void RvvInt8PerRowGemm8Cols(
     const MatrixParams<int8_t>& lhs_params, const int8_t* lhs_data,
     const MatrixParams<int8_t>& rhs_params, const int8_t* rhs_data,
     const MatrixParams<int8_t>& dst_params, int8_t* dst_data,
-    const Int8PerRowGemmParams& params, int col, int32_t* scratch,
-    size_t scratch_stride) {
+    const Int8PerRowGemmParams& params, int col) {
   const int rows = lhs_params.rows;
   const int depth = lhs_params.cols;
   for (int row = 0; row < rows;) {
@@ -798,28 +808,42 @@ inline void RvvInt8PerRowGemm8Cols(
       acc7 = TFLITE_RVV_VWMACC_VX_I32M1(
           acc7, static_cast<int16_t>(rhs7[k]), weights, vl);
     }
-    TFLITE_RVV_VSE32_I32M1(scratch + 0 * scratch_stride, acc0, vl);
-    TFLITE_RVV_VSE32_I32M1(scratch + 1 * scratch_stride, acc1, vl);
-    TFLITE_RVV_VSE32_I32M1(scratch + 2 * scratch_stride, acc2, vl);
-    TFLITE_RVV_VSE32_I32M1(scratch + 3 * scratch_stride, acc3, vl);
-    TFLITE_RVV_VSE32_I32M1(scratch + 4 * scratch_stride, acc4, vl);
-    TFLITE_RVV_VSE32_I32M1(scratch + 5 * scratch_stride, acc5, vl);
-    TFLITE_RVV_VSE32_I32M1(scratch + 6 * scratch_stride, acc6, vl);
-    TFLITE_RVV_VSE32_I32M1(scratch + 7 * scratch_stride, acc7, vl);
-    for (size_t lane = 0; lane < vl; ++lane) {
-      const int output_row = row + lane;
-      for (int c = 0; c < 8; ++c) {
-        int32_t value = scratch[c * scratch_stride + lane];
-        value = MultiplyByQuantizedMultiplier(
-            value, params.multiplier_fixedpoint_perchannel[output_row],
-            params.multiplier_exponent_perchannel[output_row]);
-        value += dst_params.zero_point;
-        value = std::max<int32_t>(
-            params.clamp_min, std::min<int32_t>(params.clamp_max, value));
-        dst_data[(col + c) * dst_params.rows + output_row] =
-            static_cast<int8_t>(value);
-      }
-    }
+    const vint32m1_t multiplier = TFLITE_RVV_VLE32_I32M1(
+        params.multiplier_fixedpoint_perchannel + row, vl);
+    const vint32m1_t shift = TFLITE_RVV_VLE32_I32M1(
+        params.multiplier_exponent_perchannel + row, vl);
+    acc0 = RvvFinalizeInt8PerRowGemm(acc0, multiplier, shift, dst_params,
+                                     params, vl);
+    acc1 = RvvFinalizeInt8PerRowGemm(acc1, multiplier, shift, dst_params,
+                                     params, vl);
+    acc2 = RvvFinalizeInt8PerRowGemm(acc2, multiplier, shift, dst_params,
+                                     params, vl);
+    acc3 = RvvFinalizeInt8PerRowGemm(acc3, multiplier, shift, dst_params,
+                                     params, vl);
+    acc4 = RvvFinalizeInt8PerRowGemm(acc4, multiplier, shift, dst_params,
+                                     params, vl);
+    acc5 = RvvFinalizeInt8PerRowGemm(acc5, multiplier, shift, dst_params,
+                                     params, vl);
+    acc6 = RvvFinalizeInt8PerRowGemm(acc6, multiplier, shift, dst_params,
+                                     params, vl);
+    acc7 = RvvFinalizeInt8PerRowGemm(acc7, multiplier, shift, dst_params,
+                                     params, vl);
+    optimized_ops::rvv::StoreInt8FromInt32(
+        dst_data + (col + 0) * dst_params.rows + row, acc0, vl);
+    optimized_ops::rvv::StoreInt8FromInt32(
+        dst_data + (col + 1) * dst_params.rows + row, acc1, vl);
+    optimized_ops::rvv::StoreInt8FromInt32(
+        dst_data + (col + 2) * dst_params.rows + row, acc2, vl);
+    optimized_ops::rvv::StoreInt8FromInt32(
+        dst_data + (col + 3) * dst_params.rows + row, acc3, vl);
+    optimized_ops::rvv::StoreInt8FromInt32(
+        dst_data + (col + 4) * dst_params.rows + row, acc4, vl);
+    optimized_ops::rvv::StoreInt8FromInt32(
+        dst_data + (col + 5) * dst_params.rows + row, acc5, vl);
+    optimized_ops::rvv::StoreInt8FromInt32(
+        dst_data + (col + 6) * dst_params.rows + row, acc6, vl);
+    optimized_ops::rvv::StoreInt8FromInt32(
+        dst_data + (col + 7) * dst_params.rows + row, acc7, vl);
     row += vl;
   }
 }
@@ -962,13 +986,10 @@ inline void RvvInt8PerRowGemmRange(
     const MatrixParams<int8_t>& rhs_params, const int8_t* rhs_data,
     const MatrixParams<int8_t>& dst_params, int8_t* dst_data,
     const Int8PerRowGemmParams& params, int col_start, int col_end) {
-  const size_t scratch_stride = TFLITE_RVV_VSETVLMAX_E32M1();
-  std::vector<int32_t> scratch(8 * scratch_stride);
   int col = col_start;
   for (; col + 8 <= col_end; col += 8) {
     RvvInt8PerRowGemm8Cols(lhs_params, lhs_data, rhs_params, rhs_data,
-                           dst_params, dst_data, params, col, scratch.data(),
-                           scratch_stride);
+                           dst_params, dst_data, params, col);
   }
   for (; col < col_end; ++col) {
     const int depth = lhs_params.cols;
@@ -985,19 +1006,14 @@ inline void RvvInt8PerRowGemmRange(
         acc = TFLITE_RVV_VWMACC_VX_I32M1(
             acc, static_cast<int16_t>(rhs[k]), weights, vl);
       }
-      TFLITE_RVV_VSE32_I32M1(scratch.data(), acc, vl);
-      for (size_t lane = 0; lane < vl; ++lane) {
-        const int output_row = row + lane;
-        int32_t value = scratch[lane];
-        value = MultiplyByQuantizedMultiplier(
-            value, params.multiplier_fixedpoint_perchannel[output_row],
-            params.multiplier_exponent_perchannel[output_row]);
-        value += dst_params.zero_point;
-        value = std::max<int32_t>(
-            params.clamp_min, std::min<int32_t>(params.clamp_max, value));
-        dst_data[col * dst_params.rows + output_row] =
-            static_cast<int8_t>(value);
-      }
+      const vint32m1_t multiplier = TFLITE_RVV_VLE32_I32M1(
+          params.multiplier_fixedpoint_perchannel + row, vl);
+      const vint32m1_t shift = TFLITE_RVV_VLE32_I32M1(
+          params.multiplier_exponent_perchannel + row, vl);
+      acc = RvvFinalizeInt8PerRowGemm(acc, multiplier, shift, dst_params,
+                                      params, vl);
+      optimized_ops::rvv::StoreInt8FromInt32(
+          dst_data + col * dst_params.rows + row, acc, vl);
       row += vl;
     }
   }
