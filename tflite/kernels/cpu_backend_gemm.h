@@ -16,13 +16,21 @@ limitations under the License.
 #ifndef TENSORFLOW_LITE_KERNELS_CPU_BACKEND_GEMM_H_
 #define TENSORFLOW_LITE_KERNELS_CPU_BACKEND_GEMM_H_
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <type_traits>
+#include <vector>
 
 #include "ruy/profiler/instrumentation.h"  // from @ruy
 #include "tflite/kernels/cpu_backend_context.h"
+#include "tflite/kernels/cpu_backend_threadpool.h"
 #include "tflite/kernels/cpu_backend_gemm_custom_gemv.h"
 #include "tflite/kernels/cpu_backend_gemm_params.h"
 #include "tflite/kernels/cpu_backend_gemm_ruy.h"
+#if defined(__riscv_vector)
+#include "tflite/kernels/internal/optimized/rvv_optimized_ops.h"
+#endif
 
 #ifndef TFLITE_WITH_RUY
 #include "tflite/kernels/cpu_backend_gemm_eigen.h"
@@ -33,6 +41,204 @@ limitations under the License.
 namespace tflite {
 
 namespace cpu_backend_gemm {
+
+#if defined(__riscv_vector)
+namespace detail {
+
+// Only large convolution-shaped products justify thread-pool setup. Small
+// products retain the original single-thread path; the 4M MAC threshold admits
+// medium MobileNetV2 GEMMs while the output gate rejects shallow tails.
+constexpr std::int64_t kRvvGemmThreadingMinOutputElements = 65536;
+// A210 A/B shows that medium pointwise GEMMs also benefit from threading.
+constexpr std::int64_t kRvvGemmThreadingMinMacs = 4 * 1024 * 1024;
+constexpr std::int64_t kRvvQuantizedGemmThreadingMinMacs = 2 * 1024 * 1024;
+
+inline int RvvGemmThreadCount(int lhs_rows, int depth, int cols,
+                              int max_num_threads,
+                              std::int64_t min_macs = kRvvGemmThreadingMinMacs) {
+  const std::int64_t output_elements =
+      static_cast<std::int64_t>(lhs_rows) * cols;
+  const std::int64_t macs = output_elements * depth;
+  if (max_num_threads <= 1 || cols <= 1 ||
+      (output_elements < kRvvGemmThreadingMinOutputElements &&
+       macs < min_macs)) {
+    return 1;
+  }
+  return std::min(max_num_threads, cols);
+}
+
+struct RvvGemmFloatTask : cpu_backend_threadpool::Task {
+  RvvGemmFloatTask(const float* lhs, int lhs_rows, int depth, const float* rhs,
+                  int cols, float* dst, const float* bias, float clamp_min,
+                  float clamp_max, int col_start)
+      : lhs_(lhs),
+        lhs_rows_(lhs_rows),
+        depth_(depth),
+        rhs_(rhs),
+        cols_(cols),
+        dst_(dst),
+        bias_(bias),
+        clamp_min_(clamp_min),
+        clamp_max_(clamp_max),
+        col_start_(col_start) {}
+
+  void Run() override {
+    rvv_optimized_ops::RvvGemmFloat(
+        lhs_, lhs_rows_, depth_,
+        rhs_ + static_cast<std::size_t>(col_start_) * depth_, cols_,
+        dst_ + static_cast<std::size_t>(col_start_) * lhs_rows_, bias_,
+        clamp_min_, clamp_max_);
+  }
+
+  const float* lhs_;
+  int lhs_rows_;
+  int depth_;
+  const float* rhs_;
+  int cols_;
+  float* dst_;
+  const float* bias_;
+  float clamp_min_;
+  float clamp_max_;
+  int col_start_;
+};
+
+inline void RvvGemmFloatThreaded(
+    const float* lhs, int lhs_rows, int depth, const float* rhs, int cols,
+    float* dst, const float* bias, float clamp_min, float clamp_max,
+    CpuBackendContext* context) {
+  const int thread_count = RvvGemmThreadCount(
+      lhs_rows, depth, cols,
+      context == nullptr ? 1 : context->max_num_threads());
+  if (thread_count == 1) {
+    rvv_optimized_ops::RvvGemmFloat(lhs, lhs_rows, depth, rhs, cols, dst, bias,
+                                    clamp_min, clamp_max);
+    return;
+  }
+
+  std::vector<RvvGemmFloatTask> tasks;
+  tasks.reserve(thread_count);
+  for (int task = 0; task < thread_count; ++task) {
+    const int col_start = task * cols / thread_count;
+    const int col_end = (task + 1) * cols / thread_count;
+    tasks.emplace_back(lhs, lhs_rows, depth, rhs, col_end - col_start, dst,
+                       bias, clamp_min, clamp_max, col_start);
+  }
+  cpu_backend_threadpool::Execute(tasks.size(), tasks.data(), context);
+}
+
+template <typename LhsScalar, typename RhsScalar, typename DstScalar>
+struct RvvGemmQuantizedTask : cpu_backend_threadpool::Task {
+  RvvGemmQuantizedTask(
+      const LhsScalar* lhs, int lhs_rows, int depth, int lhs_zero_point,
+      const RhsScalar* rhs, int cols, int rhs_zero_point, DstScalar* dst,
+      const int32_t* bias, int32_t multiplier, int multiplier_shift,
+      const int32_t* multiplier_perchannel, const int* shift_perchannel,
+      int32_t output_zero_point, DstScalar clamp_min, DstScalar clamp_max,
+      const int32_t* lhs_sums, int col_start)
+      : lhs_(lhs),
+        lhs_rows_(lhs_rows),
+        depth_(depth),
+        lhs_zero_point_(lhs_zero_point),
+        rhs_(rhs),
+        cols_(cols),
+        rhs_zero_point_(rhs_zero_point),
+        dst_(dst),
+        bias_(bias),
+        multiplier_(multiplier),
+        multiplier_shift_(multiplier_shift),
+        multiplier_perchannel_(multiplier_perchannel),
+        shift_perchannel_(shift_perchannel),
+        output_zero_point_(output_zero_point),
+         clamp_min_(clamp_min),
+         clamp_max_(clamp_max),
+         lhs_sums_(lhs_sums),
+         col_start_(col_start) {}
+
+  void Run() override {
+    rvv_optimized_ops::RvvGemmQuantized<LhsScalar, RhsScalar, DstScalar>(
+        lhs_, lhs_rows_, depth_, lhs_zero_point_,
+        rhs_ + static_cast<std::size_t>(col_start_) * depth_, cols_,
+        rhs_zero_point_, dst_ + static_cast<std::size_t>(col_start_) * lhs_rows_,
+        bias_, multiplier_, multiplier_shift_, multiplier_perchannel_,
+         shift_perchannel_, output_zero_point_, clamp_min_, clamp_max_,
+         lhs_sums_);
+  }
+
+  const LhsScalar* lhs_;
+  int lhs_rows_;
+  int depth_;
+  int lhs_zero_point_;
+  const RhsScalar* rhs_;
+  int cols_;
+  int rhs_zero_point_;
+  DstScalar* dst_;
+  const int32_t* bias_;
+  int32_t multiplier_;
+  int multiplier_shift_;
+  const int32_t* multiplier_perchannel_;
+  const int* shift_perchannel_;
+  int32_t output_zero_point_;
+  DstScalar clamp_min_;
+  DstScalar clamp_max_;
+  const int32_t* lhs_sums_;
+  int col_start_;
+};
+
+template <typename LhsScalar, typename RhsScalar, typename DstScalar>
+inline void RvvGemmQuantizedThreaded(
+    const LhsScalar* lhs, int lhs_rows, int depth, int lhs_zero_point,
+    const RhsScalar* rhs, int cols, int rhs_zero_point, DstScalar* dst,
+    const int32_t* bias, int32_t multiplier, int multiplier_shift,
+    const int32_t* multiplier_perchannel, const int* shift_perchannel,
+    int32_t output_zero_point, DstScalar clamp_min, DstScalar clamp_max,
+    CpuBackendContext* context) {
+  const int thread_count = RvvGemmThreadCount(
+      lhs_rows, depth, cols,
+      context == nullptr ? 1 : context->max_num_threads(),
+      kRvvQuantizedGemmThreadingMinMacs);
+  // Every task must retain at least one 2-column tile; splitting a narrow N
+  // across more workers silently disables the RVV 2x2 dispatch.
+  const int pair_thread_count = std::max(1, cols / 2);
+  const int bounded_thread_count = std::min(thread_count, pair_thread_count);
+  if (bounded_thread_count == 1) {
+    rvv_optimized_ops::RvvGemmQuantized<LhsScalar, RhsScalar, DstScalar>(
+        lhs, lhs_rows, depth, lhs_zero_point, rhs, cols, rhs_zero_point, dst,
+        bias, multiplier, multiplier_shift, multiplier_perchannel,
+        shift_perchannel, output_zero_point, clamp_min, clamp_max);
+    return;
+  }
+
+  std::vector<int32_t> lhs_sums;
+  const int32_t* lhs_sum_data = nullptr;
+  if constexpr (std::is_same_v<LhsScalar, int8_t> &&
+                std::is_same_v<RhsScalar, int8_t> &&
+                std::is_same_v<DstScalar, int8_t>) {
+    if (lhs_zero_point == 0 && rhs_zero_point != 0 &&
+        tensor_utils::RvvVlenClassBits() >= 256 && lhs_rows >= 8 &&
+        depth >= 16) {
+      lhs_sums.resize(lhs_rows);
+      for (int row = 0; row < lhs_rows; ++row)
+        for (int i = 0; i < depth; ++i) lhs_sums[row] += lhs[row * depth + i];
+      lhs_sum_data = lhs_sums.data();
+    }
+  }
+
+  std::vector<RvvGemmQuantizedTask<LhsScalar, RhsScalar, DstScalar>> tasks;
+  tasks.reserve(bounded_thread_count);
+  for (int task = 0; task < bounded_thread_count; ++task) {
+    const int col_start = task * cols / bounded_thread_count;
+    const int col_end = (task + 1) * cols / bounded_thread_count;
+    tasks.emplace_back(
+        lhs, lhs_rows, depth, lhs_zero_point, rhs, col_end - col_start,
+        rhs_zero_point, dst, bias, multiplier, multiplier_shift,
+        multiplier_perchannel, shift_perchannel, output_zero_point, clamp_min,
+         clamp_max, lhs_sum_data, col_start);
+  }
+  cpu_backend_threadpool::Execute(tasks.size(), tasks.data(), context);
+}
+
+}  // namespace detail
+#endif
 
 // The main entry point for CpuBackendGemm::Gemm.
 //
@@ -157,6 +363,52 @@ void Gemm(const MatrixParams<LhsScalar>& lhs_params, const LhsScalar* lhs_data,
                                                        params, context);
     return;
   }
+#if defined(__riscv_vector)
+  if constexpr (std::is_same_v<LhsScalar, float> &&
+                std::is_same_v<RhsScalar, float> &&
+                std::is_same_v<AccumScalar, float> &&
+                std::is_same_v<DstScalar, float>) {
+    if (lhs_params.order == Order::kRowMajor &&
+        rhs_params.order == Order::kColMajor &&
+        dst_params.order == Order::kColMajor && !context->use_caching()) {
+      detail::RvvGemmFloatThreaded(
+          lhs_data, lhs_params.rows, lhs_params.cols, rhs_data, rhs_params.cols,
+          dst_data, params.bias, params.clamp_min, params.clamp_max, context);
+      return;
+    }
+  } else if constexpr (std::is_same_v<AccumScalar, std::int32_t> &&
+                       (std::is_same_v<LhsScalar, std::int8_t> ||
+                        std::is_same_v<LhsScalar, std::uint8_t>) &&
+                       (std::is_same_v<RhsScalar, std::int8_t> ||
+                        std::is_same_v<RhsScalar, std::uint8_t>) &&
+                       (std::is_same_v<DstScalar, std::int8_t> ||
+                        std::is_same_v<DstScalar, std::uint8_t>) &&
+                       (quantization_flavor ==
+                            QuantizationFlavor::kIntegerWithUniformMultiplier ||
+                        quantization_flavor ==
+                            QuantizationFlavor::kIntegerWithPerRowMultiplier)) {
+    // VLEN=128 wins on the large early convolutions; wider VLENs keep the
+    // conservative gate until their larger kernel has an independent win.
+    const std::int64_t max_output_elements =
+        tensor_utils::RvvVlenClassBits() == 128 ? 16000000 : 3000000;
+    if (lhs_params.order == Order::kRowMajor &&
+        rhs_params.order == Order::kColMajor &&
+        dst_params.order == Order::kColMajor && !context->use_caching() &&
+        static_cast<std::int64_t>(lhs_params.rows) * rhs_params.cols <=
+            max_output_elements) {
+      detail::RvvGemmQuantizedThreaded(
+          lhs_data, lhs_params.rows, lhs_params.cols,
+          static_cast<int>(lhs_params.zero_point), rhs_data, rhs_params.cols,
+          static_cast<int>(rhs_params.zero_point), dst_data, params.bias,
+          params.multiplier_fixedpoint, params.multiplier_exponent,
+          params.multiplier_fixedpoint_perchannel,
+          params.multiplier_exponent_perchannel,
+          static_cast<int32_t>(dst_params.zero_point), params.clamp_min,
+          params.clamp_max, context);
+      return;
+    }
+  }
+#endif
   // If we did not choose to force usage of ruy above, then we may now consider
   // using custom GEMV code for the matrix*vector cases.
   const bool try_custom_gemv = (dst_params.cols == 1);
