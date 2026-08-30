@@ -39,6 +39,7 @@ limitations under the License.
 #define __riscv_vle16_v_i16mf2 vle16_v_i16mf2
 #define __riscv_vle16_v_i16m2 vle16_v_i16m2
 #define __riscv_vle32_v_f32m1 vle32_v_f32m1
+#define __riscv_vle32_v_f32m4 vle32_v_f32m4
 #define __riscv_vle32_v_i32m1 vle32_v_i32m1
 #define __riscv_vle32_v_i32m2 vle32_v_i32m2
 #define __riscv_vle32_v_u32m1 vle32_v_u32m1
@@ -83,6 +84,8 @@ limitations under the License.
 #define __riscv_vfmv_v_f_f32m1 vfmv_v_f_f32m1
 #define __riscv_vfredmax_vs_f32m1_f32m1(values, seed, vl) \
   vfredmax_vs_f32m1_f32m1(seed, values, seed, vl)
+#define __riscv_vfredmax_vs_f32m4_f32m1(values, seed, vl) \
+  vfredmax_vs_f32m4_f32m1(seed, values, seed, vl)
 #define __riscv_vfredmin_vs_f32m1_f32m1(values, seed, vl) \
   vfredmin_vs_f32m1_f32m1(seed, values, seed, vl)
 #define __riscv_vfredosum_vs_f32m1_f32m1(values, seed, vl) \
@@ -278,11 +281,13 @@ inline size_t ArgMaxFloat(size_t size, const float* input) {
   size_t best_index = 0;
   size_t base = 1;
   while (base < size) {
-    const size_t vl = __riscv_vsetvl_e32m1(size - base);
-    const vfloat32m1_t values = __riscv_vle32_v_f32m1(input + base, vl);
+    // A wider group amortizes vsetvl and reduction overhead for the short,
+    // contiguous class-score rows commonly consumed by postprocessing.
+    const size_t vl = __riscv_vsetvl_e32m4(size - base);
+    const vfloat32m4_t values = __riscv_vle32_v_f32m4(input + base, vl);
     const vfloat32m1_t seed = __riscv_vfmv_v_f_f32m1(best, vl);
     const float chunk_best = __riscv_vfmv_f_s_f32m1_f32(
-        __riscv_vfredmax_vs_f32m1_f32m1(values, seed, vl));
+        __riscv_vfredmax_vs_f32m4_f32m1(values, seed, vl));
     if (chunk_best > best) {
       for (size_t lane = 0; lane < vl; ++lane) {
         if (input[base + lane] == chunk_best) {
