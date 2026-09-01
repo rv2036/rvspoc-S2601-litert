@@ -15,7 +15,7 @@
 - 操作系统：Bianbu Star 2.1，Linux 6.6.63，glibc 2.39
 - 编译器：GNU GCC 16.1，`riscv64-unknown-linux-gnu`
 - 模拟器：QEMU 8.2.9 user mode，VLEN=128/256/512
-- 性能模式：单线程，模型预热后连续运行 50 次
+- 性能模式：4 线程，预热 3 次后连续运行 10 次；结果取两轮统计值的中位数
 
 赛事验证平台为 A210；MUSE Pi Pro 仅为提交前真机验证环境，代码不限定该板卡。构建依赖 CMake、C++17、主机版 flatc/protoc，以及源码树自带或 CMake 获取的 FlatBuffers、gemmlowp 和 GoogleTest。所有命令均以普通用户执行，不依赖 root 权限。模型文件路径应替换为本地合法取得的 `.tflite` 文件。
 
@@ -78,9 +78,9 @@ done
 将两个构建目录中的 `tools/benchmark/benchmark_model` 和模型复制到同一设备，固定同一 CPU 核后分别执行：
 
 ```sh
-taskset -c 7 ./benchmark_model \
+taskset -c 4-7 ./benchmark_model \
   --graph=/path/to/model.tflite \
-  --num_threads=1 --warmup_runs=10 --num_runs=50
+  --num_threads=4 --warmup_runs=3 --num_runs=10
 ```
 
 MUSE Pi Pro 实测结果如下。平均延迟单位为毫秒，加速比为 `标量 / RVV`。
@@ -91,7 +91,7 @@ MUSE Pi Pro 实测结果如下。平均延迟单位为毫秒，加速比为 `标
 | MobileNetV1 UINT8 | 367.736 | 67.129 | 66.869 | 68.542 | 5.48x |
 | MobileNetV2 FP32 | 471.986 | 338.218 | 334.524 | 354.485 | 1.40x |
 | MobileNetV2 UINT8 | 291.210 | 48.848 | 48.635 | 49.727 | 5.96x |
-| EfficientDet-Lite0 FP32 | 4296.045 | 165.909 | 164.463 | 172.258 | 25.89x |
+| EfficientDet-Lite0 INT8 | 4296.045 | 165.909 | 164.463 | 172.258 | 25.89x |
 
 稳定性、吞吐和资源指标如下。吞吐按 `1000 / 平均延迟` 计算，初始化与 footprint 取 `benchmark_model` 输出。
 
@@ -101,7 +101,7 @@ MUSE Pi Pro 实测结果如下。平均延迟单位为毫秒，加速比为 `标
 | MobileNetV1 UINT8 | 14.897 | 0.659 | 1.021 | 4.183 | 11.750 |
 | MobileNetV2 FP32 | 2.956 | 9.353 | 1.048 | 3.932 | 38.344 |
 | MobileNetV2 UINT8 | 20.472 | 0.514 | 1.018 | 5.771 | 10.750 |
-| EfficientDet-Lite0 FP32 | 6.027 | 2.991 | 1.038 | 15.751 | 22.021 |
+| EfficientDet-Lite0 INT8 | 6.027 | 2.991 | 1.038 | 15.751 | 22.021 |
 
 每一行都使用相同模型文件、线程数、预热次数、运行次数和设备状态。`benchmark_model` 负责测量运行时延迟；算子数值正确性由上一节的专项对照测试验证。模型级 Top-1 精度验证必须使用相同的官方评测数据集：FP32 对 x86 参考的允许差异为 0.1%，INT8 为 1%；算子容差分别为相对误差 `1e-5` 和差值 1 LSB。本文不以无标签的性能输入代替模型精度数据。
 
