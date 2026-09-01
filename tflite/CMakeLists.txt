@@ -67,6 +67,7 @@ set(TF_SOURCE_DIR "${TENSORFLOW_SOURCE_DIR}/tensorflow")
 set(TSL_SOURCE_DIR "${TENSORFLOW_SOURCE_DIR}/third_party/xla/third_party/tsl")
 set(XLA_SOURCE_DIR "${TENSORFLOW_SOURCE_DIR}/third_party/xla/")
 set(TFLITE_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}")
+get_filename_component(TFLITE_REPOSITORY_ROOT "${TFLITE_SOURCE_DIR}/.." REALPATH)
 set(CMAKE_MODULE_PATH
   "${TFLITE_SOURCE_DIR}/tools/cmake/modules"
   ${CMAKE_MODULE_PATH}
@@ -631,6 +632,9 @@ populate_tflite_source_vars("kernels/internal" TFLITE_KERNEL_INTERNAL_SRCS)
 populate_tflite_source_vars("kernels/internal/optimized"
   TFLITE_KERNEL_INTERNAL_OPT_SRCS
 )
+populate_tflite_source_vars("kernels/internal/optimized/rvv"
+  TFLITE_KERNEL_INTERNAL_OPT_RVV_SRCS
+)
 populate_tflite_source_vars("kernels/internal/optimized/integer_ops"
   TFLITE_KERNEL_INTERNAL_OPT_INTEGER_OPS_SRCS
 )
@@ -701,6 +705,7 @@ set(_ALL_TFLITE_SRCS
   ${TFLITE_EXPERIMENTAL_RUY_SRCS}
   ${TFLITE_KERNEL_INTERNAL_OPT_4BIT_SRCS}
   ${TFLITE_KERNEL_INTERNAL_OPT_INTEGER_OPS_SRCS}
+  ${TFLITE_KERNEL_INTERNAL_OPT_RVV_SRCS}
   ${TFLITE_KERNEL_INTERNAL_OPT_SPARSE_OPS_SRCS}
   ${TFLITE_KERNEL_INTERNAL_OPT_SRCS}
   ${TFLITE_KERNEL_INTERNAL_REF_INTEGER_OPS_SRCS}
@@ -738,6 +743,394 @@ set(_ALL_TFLITE_SRCS
   # go/keep-sorted end
 )
 
+if(CMAKE_SYSTEM_PROCESSOR STREQUAL "riscv64" AND
+   CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  # Keep the generally faster C906 schedule for the library, but compile the
+  # UINT8 RVV pointwise wrapper with the schedule that wins on A210. The
+  # no-weak option makes the header-inline kernel bodies local to this
+  # translation unit so their tuned copies cannot be replaced by another
+  # COMDAT instance.
+  set(TFLITE_RVV_UINT8_TUNE_EXTRA "" CACHE STRING
+      "Extra compiler options for the A210 UINT8 pointwise tuning unit")
+  option(TFLITE_RVV_DEPTHWISE_SIFIVE7
+         "Compile the depthwise kernel translation unit with SiFive 7 scheduling"
+         ON)
+  option(TFLITE_RVV_F32_DEPTHWISE_SIFIVE7
+         "Compile only the FP32 RVV depthwise entry point with SiFive 7 scheduling"
+         ON)
+  option(TFLITE_RVV_REQUANT_NEGATIVE_PREBIAS_ALL
+         "Apply exact negative pre-bias to every RVV requant translation unit"
+         OFF)
+  option(TFLITE_RVV_INT8_PREPARED_RIGHT_SHIFT
+         "Cache signed INT8 per-channel right shifts during Conv preparation"
+         OFF)
+  option(TFLITE_RVV_INT8_REQUANT_PAIR_BLOCKS
+         "Reuse signed INT8 requant parameters across two seven-pixel blocks"
+         OFF)
+  option(TFLITE_RVV_INT8_REQUANT_TRIPLE_BLOCKS
+         "Reuse signed INT8 requant parameters across three seven-pixel blocks"
+         OFF)
+  option(TFLITE_RVV_INT8_REQUANT_QUAD_BLOCKS
+         "Reuse signed INT8 requant parameters across four seven-pixel blocks"
+         OFF)
+  option(TFLITE_RVV_INT8_SKIP_SCRATCH_ZERO
+         "Do not clear signed INT8 accumulator scratch before full overwrite"
+         OFF)
+  option(TFLITE_RVV_INT8_REUSE_SCRATCH
+         "Reuse fully overwritten signed INT8 scratch per worker thread"
+         OFF)
+  option(TFLITE_RVV_INT8_STACK_SCRATCH
+         "Use bounded stack storage for signed INT8 accumulator scratch"
+         OFF)
+  option(TFLITE_RVV_INT8_FULL_ACTIVATION_FASTPATH
+         "Use int8 narrowing saturation when activation spans the full range"
+         OFF)
+  option(TFLITE_RVV_INT8_DEPTHWISE_FULL_ACTIVATION_FASTPATH
+         "Use int8 narrowing saturation for full-range signed depthwise"
+         OFF)
+  option(TFLITE_RVV_INT8_DEPTHWISE_PREPARED_RIGHT_SHIFT
+         "Prepare strict-negative signed depthwise right shifts once"
+         OFF)
+  option(TFLITE_RVV_INT8_DEPTHWISE_FUSED_REQUANT
+         "Requantize signed depthwise accumulators before scratch writeback"
+         OFF)
+  option(TFLITE_RVV_INT8_DEPTHWISE_SLIDING_5X5
+         "Reuse a rolling input window across four signed 5x5 outputs"
+         OFF)
+  option(TFLITE_RVV_INT8_DEPTHWISE_SLIDING_5X5_EDGES
+         "Extend the signed 5x5 rolling window to padding and tail blocks"
+         OFF)
+  option(TFLITE_RVV_INT8_DEPTHWISE_SLIDING_5X5_WIDTH7
+         "Specialize same-padded width-7 signed 5x5 rolling blocks"
+         OFF)
+  option(TFLITE_RVV_INT8_DEPTHWISE_WIDTH7_TAIL3
+         "Skip the unused fourth accumulator in the width-7 tail block"
+         OFF)
+  option(TFLITE_RVV_INT8_DEPTHWISE_SAMEPAD_TAIL2
+         "Specialize two-output SAME-padding signed 5x5 tail blocks"
+         OFF)
+  option(TFLITE_RVV_INT8_DEPTHWISE_SAMEPAD_EDGES_EXACT
+         "Skip zero-padding MACs in SAME-padded signed 5x5 edge blocks"
+         OFF)
+  option(TFLITE_RVV_F32_DEPTHWISE_SLIDING_5X5
+         "Reuse a rolling input window across four float 5x5 outputs"
+         OFF)
+  option(TFLITE_RVV_UINT8_DEPTHWISE_PIXEL_BLOCKS
+         "Compute four adjacent uint8 depthwise outputs per filter load"
+         OFF)
+  option(TFLITE_RVV_F32_DEPTHWISE_SLIDING_5X5_EDGES
+         "Extend the float 5x5 rolling window to padding and tail blocks"
+         OFF)
+  if(TFLITE_RVV_F32_DEPTHWISE_SLIDING_5X5_EDGES AND
+     NOT TFLITE_RVV_F32_DEPTHWISE_SLIDING_5X5)
+    message(FATAL_ERROR
+      "TFLITE_RVV_F32_DEPTHWISE_SLIDING_5X5_EDGES requires the interior path")
+  endif()
+  if(TFLITE_RVV_INT8_REQUANT_TRIPLE_BLOCKS AND
+     NOT TFLITE_RVV_INT8_REQUANT_PAIR_BLOCKS)
+    message(FATAL_ERROR
+      "TFLITE_RVV_INT8_REQUANT_TRIPLE_BLOCKS requires paired blocks")
+  endif()
+  if(TFLITE_RVV_INT8_REQUANT_QUAD_BLOCKS AND
+     NOT TFLITE_RVV_INT8_REQUANT_TRIPLE_BLOCKS)
+    message(FATAL_ERROR
+      "TFLITE_RVV_INT8_REQUANT_QUAD_BLOCKS requires triple blocks")
+  endif()
+  if(TFLITE_RVV_INT8_DEPTHWISE_PREPARED_RIGHT_SHIFT AND
+     NOT TFLITE_RVV_INT8_DEPTHWISE_FULL_ACTIVATION_FASTPATH)
+    message(FATAL_ERROR
+      "Depthwise prepared shifts require the full-activation fast path")
+  endif()
+  if(TFLITE_RVV_INT8_DEPTHWISE_PREPARED_RIGHT_SHIFT AND
+     NOT TFLITE_RVV_REQUANT_NEGATIVE_PREBIAS_ALL)
+    message(FATAL_ERROR
+      "Depthwise prepared shifts require exact negative pre-bias")
+  endif()
+  if(TFLITE_RVV_INT8_DEPTHWISE_FUSED_REQUANT AND
+     NOT TFLITE_RVV_INT8_DEPTHWISE_PREPARED_RIGHT_SHIFT)
+    message(FATAL_ERROR
+      "Depthwise fused requant requires prepared right shifts")
+  endif()
+  if(TFLITE_RVV_INT8_DEPTHWISE_SLIDING_5X5 AND
+     NOT TFLITE_RVV_INT8_DEPTHWISE_FUSED_REQUANT)
+    message(FATAL_ERROR
+      "Depthwise sliding 5x5 requires fused requant")
+  endif()
+  if(TFLITE_RVV_INT8_DEPTHWISE_SLIDING_5X5_EDGES AND
+     NOT TFLITE_RVV_INT8_DEPTHWISE_SLIDING_5X5)
+    message(FATAL_ERROR
+      "Depthwise sliding 5x5 edges require the interior sliding path")
+  endif()
+  if(TFLITE_RVV_INT8_DEPTHWISE_SLIDING_5X5_WIDTH7 AND
+     NOT TFLITE_RVV_INT8_DEPTHWISE_SLIDING_5X5_EDGES)
+    message(FATAL_ERROR
+      "Depthwise sliding 5x5 width-7 specialization requires edge support")
+  endif()
+  if(TFLITE_RVV_INT8_DEPTHWISE_WIDTH7_TAIL3 AND
+     NOT TFLITE_RVV_INT8_DEPTHWISE_SLIDING_5X5_WIDTH7)
+    message(FATAL_ERROR
+      "Depthwise width-7 tail3 requires the width-7 specialization")
+  endif()
+  if(TFLITE_RVV_INT8_DEPTHWISE_SAMEPAD_TAIL2 AND
+     NOT TFLITE_RVV_INT8_DEPTHWISE_WIDTH7_TAIL3)
+    message(FATAL_ERROR
+      "Depthwise SAME-padding tail2 requires the tail3 candidate chain")
+  endif()
+  if(TFLITE_RVV_INT8_DEPTHWISE_SAMEPAD_EDGES_EXACT AND
+     NOT TFLITE_RVV_INT8_DEPTHWISE_SAMEPAD_TAIL2)
+    message(FATAL_ERROR
+      "Depthwise exact SAME-padding edges require the tail2 candidate chain")
+  endif()
+  if(TFLITE_RVV_INT8_REUSE_SCRATCH AND
+     NOT TFLITE_RVV_INT8_SKIP_SCRATCH_ZERO)
+    message(FATAL_ERROR
+      "TFLITE_RVV_INT8_REUSE_SCRATCH requires skip-scratch-zero")
+  endif()
+  if(TFLITE_RVV_INT8_STACK_SCRATCH AND
+     NOT TFLITE_RVV_INT8_SKIP_SCRATCH_ZERO)
+    message(FATAL_ERROR
+      "TFLITE_RVV_INT8_STACK_SCRATCH requires skip-scratch-zero")
+  endif()
+  if(TFLITE_RVV_INT8_STACK_SCRATCH AND TFLITE_RVV_INT8_REUSE_SCRATCH)
+    message(FATAL_ERROR
+      "TFLITE_RVV_INT8_STACK_SCRATCH and REUSE_SCRATCH are exclusive")
+  endif()
+  set(TFLITE_RVV_INT8_REQUANT_UNROLL "1" CACHE STRING
+      "Partial unroll factor for the signed INT8 requant pixel loop (1, 2, or 4)")
+  if(NOT TFLITE_RVV_INT8_REQUANT_UNROLL MATCHES "^(1|2|4)$")
+    message(FATAL_ERROR
+      "TFLITE_RVV_INT8_REQUANT_UNROLL must be 1, 2, or 4")
+  endif()
+  set(_TFLITE_RVV_UINT8_TUNE_OPTIONS
+    -mtune=sifive-7-series
+    -fno-weak
+  )
+  set(_TFLITE_RVV_INT8_TUNE_OPTIONS
+    -mtune=thead-c906
+  )
+  if(TFLITE_RVV_UINT8_TUNE_EXTRA)
+    separate_arguments(_TFLITE_RVV_UINT8_TUNE_EXTRA_OPTIONS NATIVE_COMMAND
+      "${TFLITE_RVV_UINT8_TUNE_EXTRA}")
+    list(APPEND _TFLITE_RVV_UINT8_TUNE_OPTIONS
+      ${_TFLITE_RVV_UINT8_TUNE_EXTRA_OPTIONS}
+    )
+  endif()
+  if(TFLITE_RVV_DEPTHWISE_SIFIVE7)
+    set_source_files_properties(
+      ${TFLITE_SOURCE_DIR}/kernels/depthwise_conv.cc
+      PROPERTIES COMPILE_OPTIONS -mtune=sifive-7-series
+    )
+  endif()
+  if(TFLITE_RVV_INT8_DEPTHWISE_FULL_ACTIVATION_FASTPATH)
+    set_property(SOURCE ${TFLITE_SOURCE_DIR}/kernels/depthwise_conv.cc
+      APPEND PROPERTY COMPILE_OPTIONS
+        -DTFLITE_RVV_INT8_DEPTHWISE_FULL_ACTIVATION_FASTPATH=1
+    )
+  endif()
+  if(TFLITE_RVV_INT8_DEPTHWISE_PREPARED_RIGHT_SHIFT)
+    set_property(SOURCE ${TFLITE_SOURCE_DIR}/kernels/depthwise_conv.cc
+      APPEND PROPERTY COMPILE_OPTIONS
+        -DTFLITE_RVV_INT8_DEPTHWISE_PREPARED_RIGHT_SHIFT=1
+    )
+  endif()
+  if(TFLITE_RVV_INT8_DEPTHWISE_FUSED_REQUANT)
+    set_property(SOURCE ${TFLITE_SOURCE_DIR}/kernels/depthwise_conv.cc
+      APPEND PROPERTY COMPILE_OPTIONS
+        -DTFLITE_RVV_INT8_DEPTHWISE_FUSED_REQUANT=1
+    )
+  endif()
+  if(TFLITE_RVV_INT8_DEPTHWISE_SLIDING_5X5)
+    set_property(SOURCE ${TFLITE_SOURCE_DIR}/kernels/depthwise_conv.cc
+      APPEND PROPERTY COMPILE_OPTIONS
+        -DTFLITE_RVV_INT8_DEPTHWISE_SLIDING_5X5=1
+    )
+  endif()
+  if(TFLITE_RVV_INT8_DEPTHWISE_SLIDING_5X5_EDGES)
+    set_property(SOURCE ${TFLITE_SOURCE_DIR}/kernels/depthwise_conv.cc
+      APPEND PROPERTY COMPILE_OPTIONS
+        -DTFLITE_RVV_INT8_DEPTHWISE_SLIDING_5X5_EDGES=1
+    )
+  endif()
+  if(TFLITE_RVV_INT8_DEPTHWISE_SLIDING_5X5_WIDTH7)
+    set_property(SOURCE ${TFLITE_SOURCE_DIR}/kernels/depthwise_conv.cc
+      APPEND PROPERTY COMPILE_OPTIONS
+        -DTFLITE_RVV_INT8_DEPTHWISE_SLIDING_5X5_WIDTH7=1
+    )
+  endif()
+  if(TFLITE_RVV_INT8_DEPTHWISE_WIDTH7_TAIL3)
+    set_property(SOURCE ${TFLITE_SOURCE_DIR}/kernels/depthwise_conv.cc
+      APPEND PROPERTY COMPILE_OPTIONS
+        -DTFLITE_RVV_INT8_DEPTHWISE_WIDTH7_TAIL3=1
+    )
+  endif()
+  if(TFLITE_RVV_INT8_DEPTHWISE_SAMEPAD_TAIL2)
+    set_property(SOURCE ${TFLITE_SOURCE_DIR}/kernels/depthwise_conv.cc
+      APPEND PROPERTY COMPILE_OPTIONS
+        -DTFLITE_RVV_INT8_DEPTHWISE_SAMEPAD_TAIL2=1
+    )
+  endif()
+  if(TFLITE_RVV_INT8_DEPTHWISE_SAMEPAD_EDGES_EXACT)
+    set_property(SOURCE ${TFLITE_SOURCE_DIR}/kernels/depthwise_conv.cc
+      APPEND PROPERTY COMPILE_OPTIONS
+        -DTFLITE_RVV_INT8_DEPTHWISE_SAMEPAD_EDGES_EXACT=1
+    )
+  endif()
+  set(_TFLITE_RVV_UINT8_DISPATCH_SOURCE
+    ${TFLITE_SOURCE_DIR}/kernels/internal/optimized/rvv/rvv_gemm_sifive7.cc
+  )
+  set(_TFLITE_RVV_UINT8_P5_SOURCE
+    ${TFLITE_SOURCE_DIR}/kernels/internal/optimized/rvv/rvv_gemm_sifive7_p5.cc
+  )
+  set(_TFLITE_RVV_UINT8_P6_SOURCE
+    ${TFLITE_SOURCE_DIR}/kernels/internal/optimized/rvv/rvv_gemm_sifive7_p6.cc
+  )
+  set(_TFLITE_RVV_UINT8_P7_SOURCE
+    ${TFLITE_SOURCE_DIR}/kernels/internal/optimized/rvv/rvv_gemm_sifive7_p7.cc
+  )
+  set(_TFLITE_RVV_INT8_P6_SOURCE
+    ${TFLITE_SOURCE_DIR}/kernels/internal/optimized/rvv/rvv_gemm_c906_i6.cc
+  )
+  set(_TFLITE_RVV_INT8_DISPATCH_SOURCE
+    ${TFLITE_SOURCE_DIR}/kernels/fully_connected.cc
+  )
+  set(_TFLITE_RVV_F32_DEPTHWISE_SOURCE
+    ${TFLITE_SOURCE_DIR}/kernels/internal/optimized/rvv/rvv_depthwise_sifive7.cc
+  )
+  set(_TFLITE_RVV_F32_DEPTHWISE_FALLBACK_SOURCE
+    ${TFLITE_SOURCE_DIR}/kernels/internal/optimized/rvv/rvv_depthwise_sifive7_fallback.cc
+  )
+  set_source_files_properties(${_TFLITE_RVV_UINT8_DISPATCH_SOURCE}
+    PROPERTIES COMPILE_OPTIONS "${_TFLITE_RVV_UINT8_TUNE_OPTIONS}"
+  )
+  set_source_files_properties(${_TFLITE_RVV_UINT8_P5_SOURCE}
+    PROPERTIES COMPILE_OPTIONS
+      "${_TFLITE_RVV_UINT8_TUNE_OPTIONS};-DTFLITE_RVV_UINT8_POINTWISE_PIXELS=5"
+  )
+  set_source_files_properties(${_TFLITE_RVV_UINT8_P6_SOURCE}
+    PROPERTIES COMPILE_OPTIONS
+      "${_TFLITE_RVV_UINT8_TUNE_OPTIONS};-DTFLITE_RVV_UINT8_POINTWISE_PIXELS=6"
+  )
+  set_source_files_properties(${_TFLITE_RVV_UINT8_P7_SOURCE}
+    PROPERTIES COMPILE_OPTIONS
+      "${_TFLITE_RVV_UINT8_TUNE_OPTIONS};-DTFLITE_RVV_UINT8_POINTWISE_PIXELS=7;-DTFLITE_RVV_UINT8_CENTER_INPUT_SUPPORT=0;-DTFLITE_RVV_REQUANT_NEGATIVE_PREBIAS=1;-fvisibility=hidden;-fno-exceptions;-fno-rtti"
+  )
+  set_source_files_properties(${_TFLITE_RVV_INT8_P6_SOURCE}
+    PROPERTIES COMPILE_OPTIONS
+      "${_TFLITE_RVV_INT8_TUNE_OPTIONS};-DTFLITE_RVV_REQUANT_NEGATIVE_PREBIAS=1"
+  )
+  if(TFLITE_RVV_INT8_REQUANT_PAIR_BLOCKS)
+    set_property(SOURCE ${_TFLITE_RVV_INT8_P6_SOURCE} APPEND PROPERTY
+      COMPILE_OPTIONS -DTFLITE_RVV_INT8_REQUANT_PAIR_BLOCKS=1
+    )
+  endif()
+  if(TFLITE_RVV_INT8_REQUANT_TRIPLE_BLOCKS)
+    set_property(SOURCE ${_TFLITE_RVV_INT8_P6_SOURCE} APPEND PROPERTY
+      COMPILE_OPTIONS -DTFLITE_RVV_INT8_REQUANT_TRIPLE_BLOCKS=1
+    )
+  endif()
+  if(TFLITE_RVV_INT8_REQUANT_QUAD_BLOCKS)
+    set_property(SOURCE ${_TFLITE_RVV_INT8_P6_SOURCE} APPEND PROPERTY
+      COMPILE_OPTIONS -DTFLITE_RVV_INT8_REQUANT_QUAD_BLOCKS=1
+    )
+  endif()
+  if(TFLITE_RVV_INT8_SKIP_SCRATCH_ZERO)
+    set_property(SOURCE ${_TFLITE_RVV_INT8_P6_SOURCE} APPEND PROPERTY
+      COMPILE_OPTIONS -DTFLITE_RVV_INT8_SKIP_SCRATCH_ZERO=1
+    )
+  endif()
+  if(TFLITE_RVV_INT8_REUSE_SCRATCH)
+    set_property(SOURCE ${_TFLITE_RVV_INT8_P6_SOURCE} APPEND PROPERTY
+      COMPILE_OPTIONS -DTFLITE_RVV_INT8_REUSE_SCRATCH=1
+    )
+  endif()
+  if(TFLITE_RVV_INT8_STACK_SCRATCH)
+    set_property(SOURCE ${_TFLITE_RVV_INT8_P6_SOURCE} APPEND PROPERTY
+      COMPILE_OPTIONS -DTFLITE_RVV_INT8_STACK_SCRATCH=1
+    )
+  endif()
+  if(TFLITE_RVV_INT8_FULL_ACTIVATION_FASTPATH)
+    set_property(SOURCE
+      ${_TFLITE_RVV_INT8_P6_SOURCE}
+      ${_TFLITE_RVV_INT8_DISPATCH_SOURCE}
+      APPEND PROPERTY COMPILE_OPTIONS
+        -DTFLITE_RVV_INT8_FULL_ACTIVATION_FASTPATH=1
+    )
+  endif()
+  if(NOT TFLITE_RVV_INT8_REQUANT_UNROLL STREQUAL "1")
+    set_property(SOURCE ${_TFLITE_RVV_INT8_P6_SOURCE} APPEND PROPERTY
+      COMPILE_OPTIONS
+        -DTFLITE_RVV_INT8_REQUANT_UNROLL=${TFLITE_RVV_INT8_REQUANT_UNROLL}
+    )
+  endif()
+  # Append these objects after the baseline kernel objects so their code
+  # layout stays stable. A forced anchor pulls the dispatcher in; its strong
+  # UINT8 symbol and references then pull both shape-specialized kernels.
+  list(REMOVE_ITEM _ALL_TFLITE_SRCS
+    ${_TFLITE_RVV_UINT8_DISPATCH_SOURCE}
+    ${_TFLITE_RVV_UINT8_P5_SOURCE}
+    ${_TFLITE_RVV_UINT8_P6_SOURCE}
+    ${_TFLITE_RVV_UINT8_P7_SOURCE}
+  )
+  list(APPEND _ALL_TFLITE_SRCS
+    ${_TFLITE_RVV_UINT8_P5_SOURCE}
+    ${_TFLITE_RVV_UINT8_P6_SOURCE}
+    ${_TFLITE_RVV_UINT8_P7_SOURCE}
+    ${_TFLITE_RVV_UINT8_DISPATCH_SOURCE}
+  )
+  # Keep the selective FP32 override out of ordinary RISC-V builds. When
+  # enabled, append it after the pointwise overrides to keep their established
+  # code layout unchanged, and make its header-inline bodies TU-local.
+  list(REMOVE_ITEM _ALL_TFLITE_SRCS
+    ${_TFLITE_RVV_F32_DEPTHWISE_SOURCE}
+    ${_TFLITE_RVV_F32_DEPTHWISE_FALLBACK_SOURCE}
+    ${_TFLITE_RVV_INT8_P6_SOURCE}
+  )
+  if(TFLITE_RVV_F32_DEPTHWISE_SIFIVE7)
+    set_source_files_properties(${_TFLITE_RVV_F32_DEPTHWISE_SOURCE}
+      PROPERTIES COMPILE_OPTIONS "-mtune=sifive-7-series;-fno-weak"
+    )
+    set_source_files_properties(${_TFLITE_RVV_F32_DEPTHWISE_FALLBACK_SOURCE}
+      PROPERTIES COMPILE_OPTIONS "-mtune=sifive-7-series"
+    )
+    list(APPEND _ALL_TFLITE_SRCS
+      ${_TFLITE_RVV_F32_DEPTHWISE_FALLBACK_SOURCE}
+      ${_TFLITE_RVV_F32_DEPTHWISE_SOURCE}
+    )
+  endif()
+  # The FP32 rolling 5x5 window lives in rvv_depthwise.h, so the definition has
+  # to reach whichever translation unit actually provides the FP32 entry point:
+  # the sifive7 override pair when it is enabled, and depthwise_conv.cc itself
+  # otherwise.
+  if(TFLITE_RVV_UINT8_DEPTHWISE_PIXEL_BLOCKS)
+    set_property(SOURCE ${TFLITE_SOURCE_DIR}/kernels/depthwise_conv.cc
+      APPEND PROPERTY COMPILE_OPTIONS
+        -DTFLITE_RVV_UINT8_DEPTHWISE_PIXEL_BLOCKS=1
+    )
+  endif()
+  if(TFLITE_RVV_F32_DEPTHWISE_SLIDING_5X5)
+    if(TFLITE_RVV_F32_DEPTHWISE_SIFIVE7)
+      set_property(SOURCE
+          ${_TFLITE_RVV_F32_DEPTHWISE_SOURCE}
+          ${_TFLITE_RVV_F32_DEPTHWISE_FALLBACK_SOURCE}
+        APPEND PROPERTY COMPILE_OPTIONS
+          -DTFLITE_RVV_F32_DEPTHWISE_SLIDING_5X5=1
+          $<$<BOOL:${TFLITE_RVV_F32_DEPTHWISE_SLIDING_5X5_EDGES}>:-DTFLITE_RVV_F32_DEPTHWISE_SLIDING_5X5_EDGES=1>
+      )
+    else()
+      set_property(SOURCE ${TFLITE_SOURCE_DIR}/kernels/depthwise_conv.cc
+        APPEND PROPERTY COMPILE_OPTIONS
+          -DTFLITE_RVV_F32_DEPTHWISE_SLIDING_5X5=1
+          $<$<BOOL:${TFLITE_RVV_F32_DEPTHWISE_SLIDING_5X5_EDGES}>:-DTFLITE_RVV_F32_DEPTHWISE_SLIDING_5X5_EDGES=1>
+      )
+    endif()
+  endif()
+  # Append the signed INT8 P6 copy last. The ordinary P4 symbol stays in its
+  # accepted translation unit; conv.cc calls this shape-gated wrapper.
+  list(APPEND _ALL_TFLITE_SRCS
+    ${_TFLITE_RVV_INT8_P6_SOURCE}
+  )
+  endif()
+
 if(_TFLITE_ENABLE_MMAP)
   list(FILTER _ALL_TFLITE_SRCS EXCLUDE REGEX ".*mmap_allocation_disabled\\.cc$")
 else()
@@ -747,6 +1140,17 @@ endif()
 add_library(tensorflow-lite
   ${_ALL_TFLITE_SRCS}
 )
+if(CMAKE_SYSTEM_PROCESSOR STREQUAL "riscv64" AND
+   CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  target_link_options(tensorflow-lite INTERFACE
+    "LINKER:--undefined=tflite_rvv_uint8_sifive7_force_link"
+  )
+  if(TFLITE_RVV_F32_DEPTHWISE_SIFIVE7)
+    target_link_options(tensorflow-lite INTERFACE
+      "LINKER:--undefined=tflite_rvv_f32_depthwise_sifive7_force_link"
+    )
+  endif()
+endif()
 set(_ALL_TFLITE_HDRS ${_ALL_TFLITE_SRCS})
 list(FILTER _ALL_TFLITE_HDRS INCLUDE REGEX ".*\\.h$")
 target_include_directories(tensorflow-lite
@@ -790,6 +1194,20 @@ target_compile_definitions(tensorflow-lite
     TF_PATCH_VERSION=0
     TF_VERSION_SUFFIX=""
 )
+if(CMAKE_SYSTEM_PROCESSOR STREQUAL "riscv64" AND
+   CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND
+   TFLITE_RVV_REQUANT_NEGATIVE_PREBIAS_ALL)
+  target_compile_definitions(tensorflow-lite PRIVATE
+    TFLITE_RVV_REQUANT_NEGATIVE_PREBIAS=1
+  )
+endif()
+if(CMAKE_SYSTEM_PROCESSOR STREQUAL "riscv64" AND
+   CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND
+   TFLITE_RVV_INT8_PREPARED_RIGHT_SHIFT)
+  target_compile_definitions(tensorflow-lite PRIVATE
+    TFLITE_RVV_INT8_PREPARED_RIGHT_SHIFT=1
+  )
+endif()
 add_library(${PROJECT_NAME}::tensorflowlite ALIAS tensorflow-lite)
 
 # The install targets.

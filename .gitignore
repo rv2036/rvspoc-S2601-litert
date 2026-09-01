@@ -22,9 +22,26 @@ Thumbs.db
 cmake_build_android_arm64/
 host_flatc_build/
 cmake_build/
+build-host/
+build-rv64/
+build-rv64-scalar/
+build-rvv-mock/
+build-rv64-c906/
+build-rv64-sifive7/
+build-rv64-repro/
+build-rv64-scalar-check/
+# Coverage / candidate build trees produced by scripts/build_candidate_c906.sh.
+build-rv64-cov*/
+build-rv64-cand-*/
+models/
+benchmark-results/
+__pycache__/
 
 /.bazelrc.user
 /bazel-*
 .vscode/
 *.whl
 /.litert_configure.bazelrc
+
+# Local build trees produced by the scripts in scripts/.
+build-*/

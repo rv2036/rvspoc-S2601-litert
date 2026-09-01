@@ -15,6 +15,9 @@
 
 include(OverridableFetchContent)
 
+set(TFLITE_HOST_PROTOC "" CACHE FILEPATH
+    "Path to a host-runnable protoc binary used while cross-compiling")
+
 OverridableFetchContent_Declare(
   protobuf
   GIT_REPOSITORY https://github.com/protocolbuffers/protobuf
@@ -30,7 +33,11 @@ set(protobuf_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(protobuf_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(protobuf_INSTALL OFF CACHE BOOL "" FORCE)
 set(protobuf_WITH_ZLIB OFF CACHE BOOL "" FORCE)
-set(protobuf_BUILD_PROTOC_BINARIES ON CACHE BOOL "" FORCE)
+if(CMAKE_CROSSCOMPILING AND TFLITE_HOST_PROTOC)
+  set(protobuf_BUILD_PROTOC_BINARIES OFF CACHE BOOL "" FORCE)
+else()
+  set(protobuf_BUILD_PROTOC_BINARIES ON CACHE BOOL "" FORCE)
+endif()
 
 OverridableFetchContent_GetProperties(protobuf)
 if(NOT protobuf_POPULATED)
@@ -47,4 +54,8 @@ if(NOT TARGET protobuf::libprotobuf)
   add_subdirectory(${protobuf_SOURCE_DIR} ${protobuf_BINARY_DIR})
 endif()
 
-set(Protobuf_PROTOC_EXECUTABLE protoc CACHE INTERNAL "")
+if(CMAKE_CROSSCOMPILING AND TFLITE_HOST_PROTOC)
+  set(Protobuf_PROTOC_EXECUTABLE "${TFLITE_HOST_PROTOC}" CACHE INTERNAL "" FORCE)
+else()
+  set(Protobuf_PROTOC_EXECUTABLE protoc CACHE INTERNAL "" FORCE)
+endif()
