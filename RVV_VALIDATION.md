@@ -40,6 +40,22 @@ cmake --build build-rvv --target tensorflow-lite benchmark_model -j
 
 标量对照采用同一提交、同一编译器和相同 CMake 选项，仅将 `TFLITE_RISCV_ARCH` 改为 `rv64gc`，并为标量目标加入 `-fno-tree-vectorize`。这样避免用自动向量化污染基线。
 
+## 安装与部署
+
+性能验证不需要把 LiteRT 安装到系统目录。将静态库、benchmark 和模型复制到普通用户目录即可：
+
+```sh
+mkdir -p stage/lib stage/bin
+cp build-rvv/libtensorflow-lite.a stage/lib/
+cp build-rvv/tools/benchmark/benchmark_model stage/bin/
+sha256sum stage/lib/libtensorflow-lite.a stage/bin/benchmark_model
+readelf -h stage/bin/benchmark_model
+readelf -A stage/bin/benchmark_model
+scp -r stage /path/to/models muse-pi-pro:/path/to/validation/
+```
+
+目标机只运行 `benchmark_model` 时不需要主机端 `flatc`；`flatc` 仅是交叉构建依赖。当前动态链接产物需要目标机提供兼容版本的 glibc、`libatomic`、`libstdc++` 和 `libgcc_s`，可用 `readelf -d stage/bin/benchmark_model | grep NEEDED` 复核。部署标量与 RVV 二进制时应使用不同文件名，并同时记录二进制和模型的 SHA-256，防止 A/B 测试误用产物。
+
 ## 专项正确性测试
 
 专项测试覆盖量化、反量化、算术、激活、归约、深度卷积、全连接、4-bit 和 argmax 等 RVV 路径。可用已构建的 `libtensorflow-lite.a` 编译：
@@ -104,6 +120,21 @@ MUSE Pi Pro 实测结果如下。平均延迟单位为毫秒，加速比为 `标
 | EfficientDet-Lite0 INT8 | 6.027 | 2.991 | 1.038 | 15.751 | 22.021 |
 
 每一行都使用相同模型文件、线程数、预热次数、运行次数和设备状态。`benchmark_model` 负责测量运行时延迟；算子数值正确性由上一节的专项对照测试验证。模型级 Top-1 精度验证必须使用相同的官方评测数据集：FP32 对 x86 参考的允许差异为 0.1%，INT8 为 1%；算子容差分别为相对误差 `1e-5` 和差值 1 LSB。本文不以无标签的性能输入代替模型精度数据。
+
+模型级验收应另外记录数据集名称与版本、样本数、预处理和量化参数、模型 SHA-256、x86/ARM 参考输出以及 RVV 指标。MobileNetV1/V2 使用同一 ImageNet 验证集计算 Top-1，EfficientDet-Lite0 使用同一 COCO 验证集和相同后处理参数计算检测指标。ARM Neon 延迟对比也必须固定模型、线程数、预热/运行次数和计时边界；不同微架构的绝对延迟应单独报告，不能混入本分支同机标量/RVV加速比。
+
+## RVV 覆盖审计口径
+
+排除专项测试文件后，本分支在 `tflite/kernels` 下有 20 个生产源文件或头文件包含 RVV 条件路径，专项测试包含 19 个实际执行用例和 1 个非 RVV 构建保护性跳过用例。复核命令如下：
+
+```sh
+rg -l '__riscv_vector|TFLITE_RISCV|rvv::|Rvv|RVV' \
+  tflite/kernels --glob '*.{h,cc}' \
+  | rg -v 'rvv_ops_test.cc' | sort
+rg -n '^TEST\(' tflite/kernels/internal/optimized/rvv_ops_test.cc
+```
+
+该文件数用于定位审查范围，19 项测试用于验证量化/反量化、算术、激活、归约、深度卷积、全连接、4-bit、查表、resize 和 argmin/argmax 等已接入路径；二者都不是“全部 Arm Neon/SVE 内核”的函数分母。90% 指标必须从 `v2.1.4` 的 Arm 优化注册清单逐函数建立映射表后计算，不能以源文件数或模型中被调用的算子数代替。
 
 ## 可移植性
 
