@@ -17,11 +17,11 @@
 - 模拟器：QEMU 8.2.9 user mode，VLEN=128/256/512
 - 性能模式：4 线程，预热 3 次后连续运行 10 次；结果取两轮统计值的中位数
 
-赛事验证平台为 A210；MUSE Pi Pro 仅为提交前真机验证环境，代码不限定该板卡。构建依赖 CMake、C++17、主机版 flatc/protoc，以及源码树自带或 CMake 获取的 FlatBuffers、gemmlowp 和 GoogleTest。所有命令均以普通用户执行，不依赖 root 权限。模型文件路径应替换为本地合法取得的 `.tflite` 文件。
+赛事验证平台为 A210；MUSE Pi Pro 仅为提交前真机验证环境，代码不限定该板卡。构建依赖 CMake、C++17、主机可执行的 flatc，以及源码树自带或 CMake 获取的 FlatBuffers、gemmlowp 和 GoogleTest。所有命令均以普通用户执行，不依赖 root 权限。模型文件路径应替换为本地合法取得的 `.tflite` 文件。
 
 ## 交叉构建
 
-仓库提供 `tflite/tools/cmake/riscv64-linux-gnu.toolchain.cmake`。先在主机端准备 `flatc`、`protoc` 等构建工具，然后执行：
+仓库提供 `tflite/tools/cmake/riscv64-linux-gnu.toolchain.cmake`。先在主机端准备可执行的 `flatc`，然后执行：
 
 ```sh
 cmake -S tflite -B build-rvv \
