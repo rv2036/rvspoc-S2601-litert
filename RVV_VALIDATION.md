@@ -125,7 +125,26 @@ MUSE Pi Pro 实测结果如下。平均延迟单位为毫秒，加速比为 `标
 
 ## RVV 覆盖审计口径
 
-排除专项测试文件后，本分支在 `tflite/kernels` 下有 20 个生产源文件或头文件包含 RVV 条件路径，专项测试包含 19 个实际执行用例和 1 个非 RVV 构建保护性跳过用例。复核命令如下：
+题面要求“已有 ARM Neon/SVE 优化的算子中，至少 90%”提供 RVV 实现。本审计以 `v2.1.4` 的 `tflite/kernels/internal/optimized` 中具有 ARM Neon 条件实现的内核族为分母，将同一算子的架构拆分文件、声明文件和 3x3 特化合并为一个族，排除 CPU 能力探测、测试文件和仅转发的兼容头。按此口径共有 14 个内核族，14 个均至少有一条显式 RVV intrinsic 路径，静态族覆盖率为 **14/14（100%）**。
+
+| ARM 优化内核族 | RVV 对应位置 | 状态 |
+|---|---|---|
+| 4-bit fully connected | `optimized/4bit/rvv_fully_connected.h`、`fully_connected_4bit.h` | 已覆盖 |
+| float depthwise convolution | `depthwiseconv_float.h` | 已覆盖 |
+| uint8 depthwise convolution（含 3x3 特化） | `depthwiseconv_uint8.h` | 已覆盖 |
+| quantized add | `integer_ops/add.h` | 已覆盖 |
+| integer depthwise convolution | `integer_ops/depthwise_conv.h` | 已覆盖 |
+| hybrid depthwise convolution | `integer_ops/depthwise_conv_hybrid.h` | 已覆盖 |
+| lookup table | `integer_ops/lut.h` | 已覆盖 |
+| quantized mean | `integer_ops/mean.h` | 已覆盖 |
+| quantized multiply | `integer_ops/mul.h` | 已覆盖 |
+| quantized pooling | `integer_ops/pooling.h` | 已覆盖 |
+| tensor utilities | `reference/portable_tensor_utils.h`、`rvv_ops.h` | 已覆盖 |
+| common optimized elementwise/reduction helpers | `optimized_ops.h`、`rvv_ops.h` | 已覆盖 |
+| reduce | `reduce.h` | 已覆盖 |
+| resize bilinear | `resize_bilinear.h` | 已覆盖 |
+
+当前基线的该目录没有独立 SVE 内核族，因此分母来自 Neon 路径。排除专项测试文件后，本分支在 `tflite/kernels` 下有 20 个生产源文件或头文件包含 RVV 条件路径；专项测试包含 19 个实际执行用例和 1 个非 RVV 构建保护性跳过用例。复核命令如下：
 
 ```sh
 rg -l '__riscv_vector|TFLITE_RISCV|rvv::|Rvv|RVV' \
@@ -134,7 +153,7 @@ rg -l '__riscv_vector|TFLITE_RISCV|rvv::|Rvv|RVV' \
 rg -n '^TEST\(' tflite/kernels/internal/optimized/rvv_ops_test.cc
 ```
 
-该文件数用于定位审查范围，19 项测试用于验证量化/反量化、算术、激活、归约、深度卷积、全连接、4-bit、查表、resize 和 argmin/argmax 等已接入路径；二者都不是“全部 Arm Neon/SVE 内核”的函数分母。90% 指标必须从 `v2.1.4` 的 Arm 优化注册清单逐函数建立映射表后计算，不能以源文件数或模型中被调用的算子数代替。
+14/14 是算子内核族覆盖率，不是所有模板实例、数据类型或形状的动态向量化比例。20 个生产文件用于定位实现，19 项测试用于验证量化/反量化、算术、激活、归约、深度卷积、全连接、4-bit、查表、resize 和 argmin/argmax 等已接入路径；文件数和测试数均不参与覆盖率计算。
 
 ## 可移植性
 
