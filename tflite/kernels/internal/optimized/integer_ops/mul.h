@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 
+#include "tflite/kernels/internal/optimized/rvv/rvv_elementwise.h"
 #include "fixedpoint/fixedpoint.h"
 #include "ruy/profiler/instrumentation.h"  // from @ruy
 #include "tflite/kernels/internal/common.h"
@@ -122,6 +123,13 @@ inline void MulElementwise(int size, const ArithmeticParams& params,
   }
 #endif  // NEON
 
+#if defined(__riscv_vector)
+  i = optimized_ops::rvv::MulElementwiseQuantized<int8>(
+      size, input1_data, input2_data, params.input1_offset,
+      params.input2_offset, params.output_offset, params.output_multiplier,
+      params.output_shift, params.quantized_activation_min,
+      params.quantized_activation_max, output_data);
+#endif  // defined(__riscv_vector)
   for (; i < size; ++i) {
     const int32 input1_val = params.input1_offset + input1_data[i];
     const int32 input2_val = params.input2_offset + input2_data[i];

@@ -22,6 +22,7 @@ limitations under the License.
 #endif
 
 #include "tflite/kernels/internal/optimized/optimized_ops.h"
+#include "tflite/kernels/internal/optimized/rvv/rvv_elementwise.h"
 
 namespace tflite {
 namespace optimized_integer_ops {
@@ -51,6 +52,10 @@ inline void LookupTable(const uint8_t* input_data, int num_elements,
   }
   // Postamble and non-ARM64 code: simple for loop.
 #endif
+#if defined(__riscv_vector)
+  i = optimized_ops::rvv::LookupTableRvv(input_data, num_elements, lut,
+                                         output_data);
+#endif  // defined(__riscv_vector)
   for (; i < num_elements; ++i) {
     output_data[i] = lut[input_data[i]];
   }

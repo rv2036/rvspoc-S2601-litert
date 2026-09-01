@@ -26,6 +26,7 @@ limitations under the License.
 #include "tflite/kernels/internal/compatibility.h"
 #include "tflite/kernels/internal/optimized/cpu_check.h"
 #include "tflite/kernels/internal/optimized/depthwiseconv_3x3_filter_common.h"
+#include "tflite/kernels/internal/optimized/rvv/rvv_depthwise_hybrid.h"
 #include "tflite/kernels/internal/optimized/depthwiseconv_uint8_3x3_filter.h"
 #include "tflite/kernels/internal/optimized/integer_ops/depthwise_conv_3x3_filter.h"
 #include "tflite/kernels/internal/optimized/neon_check.h"
@@ -1519,6 +1520,20 @@ inline void QuantizedDepthwiseConvAccumRowGeneric(
     const int8_t* input_ptr = input_data + in_x_origin * input_depth;
     const int input_ptr_increment = (stride - 1) * input_depth;
     for (int out_x = out_x_loop_start; out_x < out_x_loop_end; out_x++) {
+#if defined(__riscv_vector)
+      // depth_multiplier == 1 makes the channel loop a plain elementwise
+      // multiply-accumulate, which is where every depthwise layer of the
+      // contest models lands.  The arithmetic is integer, so vectorizing it
+      // is exact.
+      if (depth_multiplier == 1) {
+        optimized_ops::rvv::DepthwiseHybridAccumPixelRvv(
+            input_ptr, filter_base_ptr, input_offset, input_depth,
+            acc_buffer_ptr);
+        input_ptr += input_depth + input_ptr_increment;
+        acc_buffer_ptr += input_depth;
+        continue;
+      }
+#endif  // defined(__riscv_vector)
       const int8_t* filter_ptr = filter_base_ptr;
       for (int ic = 0; ic < input_depth; ++ic) {
         const int16_t input_val = *input_ptr++ + input_offset;

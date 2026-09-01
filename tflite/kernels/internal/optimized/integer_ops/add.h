@@ -25,6 +25,7 @@ limitations under the License.
 #include "tflite/kernels/internal/optimized/cpu_check.h"
 #include "tflite/kernels/internal/optimized/neon_check.h"
 #include "tflite/kernels/internal/optimized/optimized_ops.h"
+#include "tflite/kernels/internal/optimized/rvv/rvv_common.h"
 #include "tflite/kernels/internal/reference/integer_ops/add.h"
 #include "tflite/kernels/internal/types.h"
 
@@ -42,6 +43,37 @@ inline void AddElementwiseInt8(int size, const ArithmeticParams& params,
   TFLITE_DCHECK_GT(params.input2_offset, -256);
   TFLITE_DCHECK_LT(params.input1_offset, 256);
   TFLITE_DCHECK_LT(params.input2_offset, 256);
+
+#if defined(__riscv_vector) && !TFLITE_SINGLE_ROUNDING
+  const unsigned long previous_rounding_mode =
+      optimized_ops::rvv::SetRvvRoundToNearestUp();
+  while (i < size) {
+    const size_t vl = __riscv_vsetvl_e8m1(size - i);
+    const vint8m1_t input1_i8 = __riscv_vle8_v_i8m1(input1_data + i, vl);
+    const vint8m1_t input2_i8 = __riscv_vle8_v_i8m1(input2_data + i, vl);
+    vint32m4_t input1 = __riscv_vsext_vf4_i32m4(input1_i8, vl);
+    vint32m4_t input2 = __riscv_vsext_vf4_i32m4(input2_i8, vl);
+    input1 = __riscv_vadd_vx_i32m4(input1, params.input1_offset, vl);
+    input2 = __riscv_vadd_vx_i32m4(input2, params.input2_offset, vl);
+    input1 = __riscv_vsll_vx_i32m4(input1, params.left_shift, vl);
+    input2 = __riscv_vsll_vx_i32m4(input2, params.left_shift, vl);
+    input1 = optimized_ops::rvv::MultiplyByQuantizedMultiplierExactRvv(
+        input1, params.input1_multiplier, params.input1_shift, vl);
+    input2 = optimized_ops::rvv::MultiplyByQuantizedMultiplierExactRvv(
+        input2, params.input2_multiplier, params.input2_shift, vl);
+    vint32m4_t sum = __riscv_vadd_vv_i32m4(input1, input2, vl);
+    sum = optimized_ops::rvv::MultiplyByQuantizedMultiplierExactRvv(
+        sum, params.output_multiplier, params.output_shift, vl);
+    sum = __riscv_vadd_vx_i32m4(sum, params.output_offset, vl);
+    sum = __riscv_vmax_vx_i32m4(sum, params.quantized_activation_min, vl);
+    sum = __riscv_vmin_vx_i32m4(sum, params.quantized_activation_max, vl);
+    const vint16m2_t half = __riscv_vnclip_wx_i16m2(sum, 0, vl);
+    const vint8m1_t result = __riscv_vnclip_wx_i8m1(half, 0, vl);
+    __riscv_vse8_v_i8m1(output_data + i, result, vl);
+    i += static_cast<int>(vl);
+  }
+  optimized_ops::rvv::RestoreRvvRoundingMode(previous_rounding_mode);
+#endif
 
 #ifdef USE_NEON
   const int8x16_t output_activation_min_vector =

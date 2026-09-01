@@ -19,6 +19,8 @@ limitations under the License.
 #include <vector>
 
 #include "tflite/core/c/common.h"
+#include "tflite/kernels/cpu_backend_context.h"
+#include "tflite/kernels/cpu_backend_threadpool.h"
 #include "tflite/kernels/internal/optimized/optimized_ops.h"
 #include "tflite/kernels/internal/portable_tensor_utils.h"
 #include "tflite/kernels/internal/quantization_util.h"
@@ -88,6 +90,77 @@ static inline void Requantize(const input_type* input_data, int32_t size,
                               output_zeropoint, output_data);
   }
 }
+
+#if defined(__riscv_vector)
+template <KernelType kernel_type, typename input_type, typename output_type>
+struct RequantizeWorkerTask : cpu_backend_threadpool::Task {
+  RequantizeWorkerTask(const input_type* input_data, int32_t size,
+                       int32_t effective_scale_multiplier,
+                       int32_t effective_scale_shift, int32_t input_zeropoint,
+                       int32_t output_zeropoint, output_type* output_data)
+      : input_data(input_data),
+        size(size),
+        effective_scale_multiplier(effective_scale_multiplier),
+        effective_scale_shift(effective_scale_shift),
+        input_zeropoint(input_zeropoint),
+        output_zeropoint(output_zeropoint),
+        output_data(output_data) {}
+
+  void Run() override {
+    Requantize<kernel_type>(
+        input_data, size, effective_scale_multiplier, effective_scale_shift,
+        input_zeropoint, output_zeropoint, output_data);
+  }
+
+ private:
+  const input_type* input_data;
+  int32_t size;
+  int32_t effective_scale_multiplier;
+  int32_t effective_scale_shift;
+  int32_t input_zeropoint;
+  int32_t output_zeropoint;
+  output_type* output_data;
+};
+
+template <KernelType kernel_type, typename input_type, typename output_type>
+static inline void RequantizeInParallel(
+    const input_type* input_data, int32_t size,
+    int32_t effective_scale_multiplier, int32_t effective_scale_shift,
+    int32_t input_zeropoint, int32_t output_zeropoint,
+    output_type* output_data, CpuBackendContext* cpu_backend_context) {
+  constexpr int32_t kMinElementsPerThread = 32768;
+  const int configured_threads = optimized_ops::rvv::ReadRuntimeInt(
+      "TFLITE_RVV_QUANTIZE_THREADS", -1);
+  int thread_count = 1;
+  if (configured_threads != 0 && size >= 2 * kMinElementsPerThread) {
+    const int useful_threads = std::max(1, size / kMinElementsPerThread);
+    const int requested_threads =
+        configured_threads > 0 ? configured_threads : useful_threads;
+    thread_count =
+        std::min(requested_threads, cpu_backend_context->max_num_threads());
+  }
+  if (thread_count <= 1) {
+    Requantize<kernel_type>(
+        input_data, size, effective_scale_multiplier, effective_scale_shift,
+        input_zeropoint, output_zeropoint, output_data);
+    return;
+  }
+
+  std::vector<RequantizeWorkerTask<kernel_type, input_type, output_type>> tasks;
+  tasks.reserve(thread_count);
+  int32_t start = 0;
+  for (int task = 0; task < thread_count; ++task) {
+    const int32_t end =
+        start + (size - start) / (thread_count - task);
+    tasks.emplace_back(input_data + start, end - start,
+                       effective_scale_multiplier, effective_scale_shift,
+                       input_zeropoint, output_zeropoint, output_data + start);
+    start = end;
+  }
+  cpu_backend_threadpool::Execute(tasks.size(), tasks.data(),
+                                  cpu_backend_context);
+}
+#endif
 
 void AffineQuantizeToInt4(const tflite::QuantizationParams& op_params,
                           const RuntimeShape& input_shape,
@@ -370,6 +443,16 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
       const int8_t* input_data = GetTensorData<int8_t>(input);
       switch (output->type) {
         case kTfLiteInt8:
+#if defined(__riscv_vector)
+          if (kernel_type == kGenericOptimized) {
+            RequantizeInParallel<kernel_type>(
+                input_data, size, data->output_multiplier, data->output_shift,
+                input->params.zero_point, output->params.zero_point,
+                GetTensorData<int8_t>(output),
+                CpuBackendContext::GetFromContext(context));
+            return kTfLiteOk;
+          }
+#endif
           Requantize<kernel_type>(input_data, size, data->output_multiplier,
                                   data->output_shift, input->params.zero_point,
                                   output->params.zero_point,
@@ -398,6 +481,16 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
       const uint8_t* input_data = GetTensorData<uint8_t>(input);
       switch (output->type) {
         case kTfLiteInt8:
+#if defined(__riscv_vector)
+          if (kernel_type == kGenericOptimized) {
+            RequantizeInParallel<kernel_type>(
+                input_data, size, data->output_multiplier, data->output_shift,
+                input->params.zero_point, output->params.zero_point,
+                GetTensorData<int8_t>(output),
+                CpuBackendContext::GetFromContext(context));
+            return kTfLiteOk;
+          }
+#endif
           Requantize<kernel_type>(input_data, size, data->output_multiplier,
                                   data->output_shift, input->params.zero_point,
                                   output->params.zero_point,

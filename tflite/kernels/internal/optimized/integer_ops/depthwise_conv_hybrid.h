@@ -24,6 +24,7 @@ limitations under the License.
 #include "tflite/kernels/internal/optimized/cpu_check.h"
 #include "tflite/kernels/internal/optimized/depthwiseconv_3x3_filter_common.h"
 #include "tflite/kernels/internal/optimized/integer_ops/depthwise_conv.h"
+#include "tflite/kernels/internal/optimized/rvv/rvv_depthwise_hybrid.h"
 #include "tflite/kernels/internal/optimized/integer_ops/depthwise_conv_hybrid_3x3_filter.h"
 #include "tflite/kernels/internal/reference/depthwiseconv_uint8.h"
 #include "tflite/kernels/internal/types.h"
@@ -236,6 +237,13 @@ static void DoDepthwiseConvHybridGeneral(
             }
           }
 #endif  // USE_NEON
+#if defined(__riscv_vector)
+          optimized_ops::rvv::DepthwiseHybridStoreRvv(
+              acc_buffer, output_depth, num_output_pixels, input_scale,
+              per_channel_scales, bias_data, output_activation_min,
+              output_activation_max, output_ptr);
+          c = target_output_depth;
+#endif  // defined(__riscv_vector)
 
           for (; c < target_output_depth; c++) {
             for (int n = 0; n < num_output_pixels; ++n) {

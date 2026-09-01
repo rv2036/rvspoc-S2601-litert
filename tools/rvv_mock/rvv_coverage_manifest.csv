@@ -1,0 +1,27 @@
+operator,neon_evidence_file,neon_symbol,rvv_status,rvv_evidence
+CONV_2D,optimized_ops.h,<ruy>,partial,rvv/rvv_gemm.h PointwiseConv*Threaded + DirectConv2D*Threaded (1x1 and first-layer 3x3)
+DEPTHWISE_CONV_2D,depthwiseconv_float.h;depthwiseconv_uint8.h;integer_ops/depthwise_conv.h,DepthwiseConvImpl;DepthwiseConvGeneral,yes,rvv/rvv_depthwise.h DepthwiseConv3x3{F32|Int8|UInt8}Threaded
+FULLY_CONNECTED,optimized_ops.h,<ruy>,yes,rvv/rvv_gemm.h FullyConnected{F32|Int8}Threaded
+ADD,optimized_ops.h;integer_ops/add.h,AddElementwise;AddScalarBroadcast;AddElementwiseInt8,yes,integer_ops/add.h + optimized_ops.h RVV blocks
+QUANTIZE,optimized_ops.h,Quantize;Requantize;AffineQuantize,yes,kernels/quantize.cc RVV requantize path
+MUL,optimized_ops.h;integer_ops/mul.h,MulElementwise;MulSimpleBroadcast,yes,rvv/rvv_elementwise.h MulElementwiseF32;MulScalarBroadcastF32;MulElementwiseQuantized
+MAXIMUM,optimized_ops.h,MaximumElementwise;MaximumScalarBroadcast,yes,rvv/rvv_elementwise.h MaximumElementwiseInt8;MaximumScalarBroadcastInt8
+MINIMUM,optimized_ops.h,MinimumElementwise;MinimumScalarBroadcast,yes,rvv/rvv_elementwise.h MinimumElementwiseInt8;MinimumScalarBroadcastInt8
+DEQUANTIZE,optimized_ops.h,Dequantize,yes,rvv/rvv_elementwise.h DequantizeRvv
+AVERAGE_POOL_2D,integer_ops/pooling.h,AveragePool,yes,rvv/rvv_elementwise.h AveragePoolAccumulateInt8;AveragePoolFinalizeInt8
+MAX_POOL_2D,integer_ops/pooling.h,MaxPool,yes,rvv/rvv_elementwise.h MaxPoolAccumulateInt8;ClampStoreInt8
+HARD_SWISH,optimized_ops.h,HardSwish,yes,rvv/rvv_elementwise.h HardSwishF32
+PRELU,optimized_ops.h,PReluElementWise;PReluScalarBroadcast,yes,rvv/rvv_elementwise.h PReluElementWiseF32;PReluScalarBroadcastF32
+ARG_MAX,optimized_ops.h,ArgMaxVector,yes,rvv/rvv_elementwise.h ArgMaxVectorF32Rvv;ArgMaxVectorInt8Rvv
+ARG_MIN,optimized_ops.h,ArgMinVector,yes,rvv/rvv_elementwise.h ArgMinVectorF32Rvv;ArgMinVectorInt8Rvv
+LOGISTIC,optimized_ops.h,Logistic;Logistic16bitPrecision,yes,rvv/rvv_activation.h LogisticInt16Rvv + Activation16bitPrecisionRvv (rvv/rvv_fixedpoint.h Logistic)
+TANH,optimized_ops.h,Tanh;Tanh16bitPrecision,yes,rvv/rvv_activation.h TanhInt16Rvv + Activation16bitPrecisionRvv (rvv/rvv_fixedpoint.h Tanh)
+SOFTMAX,optimized_ops.h,FindMaxValue,yes,rvv/rvv_activation.h SoftmaxRowRvv;SoftmaxFindMaxRvv;SoftmaxSumExpRvv;SoftmaxNormalizeRvv
+LSTM,optimized_ops.h,LstmCell,yes,rvv/rvv_activation.h LstmCellInt16Rvv
+LUT,integer_ops/lut.h,LookupTable,yes,rvv/rvv_elementwise.h LookupTableRvv
+MEAN,reduce.h;integer_ops/mean.h,MeanImpl,yes,rvv/rvv_reduce.h MeanImplRvv
+RESIZE_BILINEAR,resize_bilinear.h,ResizeBilinear888Uint8;ResizeBilinearKernel2x2,yes,rvv/rvv_resize.h ResizeBilinearAccumulateRvv;ResizeBilinearKernel2x2Rvv
+SHUFFLED_FULLY_CONNECTED,optimized_ops.h,ShuffledFullyConnected;ShuffledFullyConnectedWorkerImpl,yes,rvv/rvv_shuffled_fc.h ShuffledFullyConnectedWorkerImplRvv
+DEPTHWISE_CONV_HYBRID,integer_ops/depthwise_conv_hybrid.h,DoDepthwiseConvHybridGeneral;DepthwiseConvHybridWithRounding,yes,rvv/rvv_depthwise_hybrid.h DepthwiseHybridAccumPixelRvv;DepthwiseHybridStoreRvv (depth_multiplier == 1 channel loop + dequantizing store)
+FULLY_CONNECTED_4BIT,4bit/neon_fully_connected.h,<ruy>,yes,rvv/rvv_fully_connected_4bit.h RvvRunKernel4x1x32;RvvUnpack4x1;RvvAssignBiasAndComputeOffsets (4bit/rvv_fully_connected.h dispatch)
+TENSOR_UTILS,neon_tensor_utils.cc,<ruy>,yes,rvv/rvv_tensor_utils.cc Rvv* (16 of the 20 Neon-dispatched families; sparse GEMV/layer-norm/asymmetric-quantize stay portable)
