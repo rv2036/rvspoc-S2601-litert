@@ -117,3 +117,22 @@ target_include_directories(benchmark_model
 target_link_libraries(benchmark_model
     ${TFLITE_BENCHMARK_LIBS}
 )
+
+# Model-level Top-1/Top-5 evaluation over a pack of pre-processed ImageNet
+# crops.  Built alongside benchmark_model because it needs the same runtime
+# libraries; kept out of the default build like benchmark_model is.
+add_executable(imagenet_topk_eval
+  ${TFLITE_SOURCE_DIR}/../tools/rvv_mock/imagenet_topk_eval.cc
+)
+set_target_properties(imagenet_topk_eval PROPERTIES EXCLUDE_FROM_ALL TRUE)
+target_compile_options(imagenet_topk_eval
+  PRIVATE
+    ${TFLITE_BENCHMARK_CC_OPTIONS}
+)
+target_include_directories(imagenet_topk_eval
+  PUBLIC
+    ${CMAKE_BINARY_DIR}
+)
+target_link_libraries(imagenet_topk_eval
+    ${TFLITE_BENCHMARK_LIBS}
+)

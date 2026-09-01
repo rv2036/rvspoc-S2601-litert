@@ -25,6 +25,7 @@ limitations under the License.
 #include "tflite/kernels/cpu_backend_threadpool.h"
 #include "tflite/kernels/internal/optimized/optimized_ops_utils.h"
 #include "tflite/kernels/internal/optimized/reduce_utils.h"
+#include "tflite/kernels/internal/optimized/rvv/rvv_reduce.h"
 #include "tflite/kernels/internal/reduce_common.h"
 #include "tflite/kernels/internal/reference/reduce.h"
 #include "tflite/kernels/internal/runtime_shape.h"
@@ -138,6 +139,19 @@ inline void MeanImpl(const tflite::MeanParams& op_params,
       vst1q_u8(output_data_ptr, combined_output);
     }
 #endif  // USE_NEON
+#if defined(__riscv_vector)
+    {
+      // The RVV loop is vsetvl-driven, so it covers the whole channel range in
+      // one pass and leaves nothing for the scalar remainder below.
+      const int depth = input_shape.Dims(3);
+      optimized_ops::rvv::MeanImplRvv<uint8_t>(
+          input_data + Offset(input_shape, out_b, 0, 0, 0), depth,
+          input_height, input_width, multiplier, shift, bias, kMinValue,
+          kMaxValue, out_d, end_depth,
+          output_data + Offset(output_shape, out_b, 0, 0, 0));
+      out_d = end_depth;
+    }
+#endif  // defined(__riscv_vector)
 
     for (; out_d < end_depth; ++out_d) {
       int acc = 0;

@@ -18,9 +18,12 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <new>
+#include <type_traits>
 #include <vector>
 
 #include "tflite/core/c/builtin_op_data.h"
@@ -29,6 +32,9 @@ limitations under the License.
 #include "tflite/kernels/cpu_backend_context.h"
 #include "tflite/kernels/internal/optimized/fully_connected_4bit.h"
 #include "tflite/kernels/internal/optimized/optimized_ops.h"
+#if defined(__riscv_vector)
+#include "tflite/kernels/internal/optimized/rvv/rvv_gemm.h"
+#endif
 #include "tflite/kernels/internal/optimized/sparse_ops/fully_connected.h"
 #include "tflite/kernels/internal/portable_tensor_utils.h"
 #include "tflite/kernels/internal/quantization_util.h"
@@ -51,6 +57,155 @@ limitations under the License.
 #include <unistd.h>
 #endif
 
+#ifndef TFLITE_RVV_INT8_FULL_ACTIVATION_FASTPATH
+#define TFLITE_RVV_INT8_FULL_ACTIVATION_FASTPATH 0
+#endif
+
+#if defined(__riscv_vector)
+namespace tflite {
+namespace optimized_ops {
+namespace rvv {
+
+#if defined(__GNUC__)
+__attribute__((section(".rvv_int8_p6"), noinline))
+#endif
+bool TryPointwiseConvInt8ThreadedC906Pixels6(
+    const int8_t* input, const int8_t* packed_weights, const int32_t* bias,
+    const int32_t* output_multiplier, const int* output_shift,
+#if TFLITE_RVV_INT8_PREPARED_RIGHT_SHIFT
+    const uint16_t* output_right_shift,
+#endif
+    int pixel_count,
+    int input_depth, int output_depth, int input_offset, int filter_offset,
+    int output_offset, int activation_min, int activation_max, int8_t* output,
+    CpuBackendContext* cpu_backend_context) {
+  static const int requested_pixels = [] {
+    const char* value = std::getenv("TFLITE_RVV_INT8_POINTWISE_PIXELS");
+    if (value != nullptr && value[0] == '4' && value[1] == '\0') return 4;
+    if (value != nullptr && value[0] == '6' && value[1] == '\0') return 6;
+    return 0;
+  }();
+  const char* tile = std::getenv("TFLITE_RVV_POINTWISE_TILE");
+  const bool tile_is_four =
+      tile == nullptr || (tile[0] == '4' && tile[1] == '\0');
+  const char* panel_pack =
+      std::getenv("TFLITE_RVV_POINTWISE_QUANT_PANEL_PACK");
+  const bool panel_pack_enabled =
+      panel_pack == nullptr || panel_pack[0] != '0' || panel_pack[1] != '\0';
+  const bool use_pixels6 =
+      filter_offset == 0 && VectorLengthBytes() == 16 && tile_is_four &&
+      panel_pack_enabled &&
+#if TFLITE_RVV_INT8_FULL_ACTIVATION_FASTPATH
+      activation_min == std::numeric_limits<int8_t>::min() &&
+      activation_max == std::numeric_limits<int8_t>::max() &&
+#endif
+      (requested_pixels == 6 ||
+       (requested_pixels != 4 &&
+        (pixel_count <= 196 || output_depth >= 24)));
+  if (!use_pixels6) return false;
+
+  constexpr int kPixelBlock = 7;
+  constexpr int kChannelBlock = 16;
+  const int pixel_blocks = (pixel_count + kPixelBlock - 1) / kPixelBlock;
+  const int max_threads =
+      std::min(4, std::max(1, cpu_backend_context->max_num_threads()));
+  static const int channel_split_mode =
+      ReadRuntimeInt("TFLITE_RVV_QUANT_CHANNEL_SPLIT", -1);
+  const bool force_channel_split = channel_split_mode > 0;
+  const bool disable_channel_split = channel_split_mode == 0;
+  const bool channel_split_shape =
+      pixel_count <= 4 || (pixel_count <= 64 && output_depth >= 256) ||
+      (pixel_count <= 256 && output_depth >= 384) ||
+      (force_channel_split && pixel_count <= 512);
+  if (!disable_channel_split && channel_split_shape && output_depth >= 256 &&
+      max_threads > 1) {
+    const int channel_blocks =
+        (output_depth + kChannelBlock - 1) / kChannelBlock;
+    const int channel_threads = std::min(max_threads, channel_blocks);
+    using TaskStorage =
+        typename std::aligned_storage<sizeof(FullyConnectedInt8Task),
+                                      alignof(FullyConnectedInt8Task)>::type;
+    TaskStorage task_storage[4];
+    auto* tasks = reinterpret_cast<FullyConnectedInt8Task*>(task_storage);
+    int block_start = 0;
+    for (int task = 0; task < channel_threads; ++task) {
+      const int block_end =
+          block_start +
+          (channel_blocks - block_start) / (channel_threads - task);
+      new (tasks + task) FullyConnectedInt8Task(
+          input, packed_weights, bias, pixel_count, input_depth, output_depth,
+          block_start * kChannelBlock,
+          std::min(output_depth, block_end * kChannelBlock), input_offset,
+          kPointwiseInt8Pixels6FilterSentinel, output_multiplier, output_shift,
+          /*output_multiplier=*/0, /*output_shift=*/0, output_offset,
+          activation_min, activation_max, output
+#if TFLITE_RVV_INT8_PREPARED_RIGHT_SHIFT
+          , output_right_shift
+#endif
+          );
+      block_start = block_end;
+    }
+    cpu_backend_threadpool::Execute(channel_threads, tasks,
+                                    cpu_backend_context);
+    for (int task = 0; task < channel_threads; ++task) {
+      tasks[task].~FullyConnectedInt8Task();
+    }
+    return true;
+  }
+
+  const int thread_count = std::min(max_threads, pixel_blocks);
+  if (thread_count <= 1) {
+    PointwiseConvInt8Pixels6RangeC906(
+        input, packed_weights, bias, output_multiplier, output_shift,
+#if TFLITE_RVV_INT8_PREPARED_RIGHT_SHIFT
+        output_right_shift,
+#endif
+        0,
+        pixel_count, input_depth, output_depth, 0, output_depth, input_offset,
+        output_offset, activation_min, activation_max, output);
+    return true;
+  }
+
+  using TaskStorage =
+      typename std::aligned_storage<sizeof(FullyConnectedInt8Task),
+                                    alignof(FullyConnectedInt8Task)>::type;
+  TaskStorage task_storage[4];
+  auto* tasks = reinterpret_cast<FullyConnectedInt8Task*>(task_storage);
+  int block_start = 0;
+  for (int task = 0; task < thread_count; ++task) {
+    const int block_end =
+        block_start +
+        (pixel_blocks - block_start) / (thread_count - task);
+    const int pixel_start = block_start * kPixelBlock;
+    const int pixel_end = std::min(pixel_count, block_end * kPixelBlock);
+    new (tasks + task) FullyConnectedInt8Task(
+        input + pixel_start * input_depth, packed_weights, bias,
+        pixel_end - pixel_start, input_depth, output_depth,
+        /*channel_start=*/0, output_depth, input_offset,
+        kPointwiseInt8Pixels6FilterSentinel, output_multiplier, output_shift,
+        /*output_multiplier=*/0, /*output_shift=*/0, output_offset,
+        activation_min, activation_max, output + pixel_start * output_depth
+#if TFLITE_RVV_INT8_PREPARED_RIGHT_SHIFT
+        , output_right_shift
+#endif
+        );
+    block_start = block_end;
+  }
+  cpu_backend_threadpool::Execute(thread_count, tasks, cpu_backend_context);
+  for (int task = 0; task < thread_count; ++task) {
+    tasks[task].~FullyConnectedInt8Task();
+  }
+  return true;
+}
+
+}  // namespace rvv
+}  // namespace optimized_ops
+}  // namespace tflite
+#endif  // defined(__riscv_vector)
+
+// Keep later __LINE__-based error constants identical to r39 when the
+// full-activation option is disabled.
+#line 198
 namespace tflite {
 namespace ops {
 namespace builtin {
@@ -243,6 +398,9 @@ struct OpData {
   // Used for 4bit hybrid
   std::unique_ptr<optimized_4bit::OpData4Bit> op_data_4bit = nullptr;
   TfLiteType quantized_bias_type = kTfLiteNoType;
+#if defined(__riscv_vector)
+  std::vector<int8_t> rvv_packed_weights;
+#endif
 };
 
 constexpr int kInputTensor = 0;
@@ -1725,12 +1883,49 @@ TfLiteStatus EvalQuantized(TfLiteContext* context, TfLiteNode* node,
           } else {
             filter_data = GetTensorData<int8_t>(filter);
           }
-          is_per_channel ? FullyConnectedPerChannelInt8<kernel_type>(
-                               data, input, filter, filter_data, bias, output,
-                               CpuBackendContext::GetFromContext(context))
-                         : FullyConnectedInt8<kernel_type>(
-                               data, input, filter, filter_data, bias, output,
-                               CpuBackendContext::GetFromContext(context));
+#if defined(__riscv_vector)
+          const bool use_rvv_fully_connected =
+              kernel_type != kReference &&
+              optimized_ops::rvv::GetRuntimeConfig().fully_connected_enabled &&
+              filter->type == kTfLiteInt8 && IsConstantTensor(filter);
+          if (use_rvv_fully_connected) {
+            const RuntimeShape filter_shape = GetTensorShape(filter);
+            const RuntimeShape output_shape = GetTensorShape(output);
+            const int filter_dims = filter_shape.DimensionsCount();
+            const int output_depth = filter_shape.Dims(filter_dims - 2);
+            const int input_depth = filter_shape.Dims(filter_dims - 1);
+            const int batches = output_shape.FlatSize() / output_depth;
+            const size_t packed_size =
+                static_cast<size_t>(input_depth) * output_depth;
+            if (data->rvv_packed_weights.size() != packed_size) {
+              data->rvv_packed_weights.resize(packed_size);
+              optimized_ops::rvv::PackPointwiseWeights(
+                  filter_data, output_depth, input_depth,
+                  data->rvv_packed_weights.data());
+            }
+            optimized_ops::rvv::FullyConnectedInt8Threaded(
+                GetTensorData<int8_t>(input), data->rvv_packed_weights.data(),
+                bias ? GetTensorData<int32_t>(bias) : nullptr, batches,
+                input_depth, output_depth, input_offset, filter_offset,
+                is_per_channel ? data->per_channel_output_multiplier.data()
+                               : nullptr,
+                is_per_channel ? data->per_channel_output_shift.data()
+                               : nullptr,
+                data->output_multiplier, data->output_shift, output_offset,
+                data->output_activation_min, data->output_activation_max,
+                GetTensorData<int8_t>(output),
+                CpuBackendContext::GetFromContext(context));
+          } else {
+#endif
+            is_per_channel ? FullyConnectedPerChannelInt8<kernel_type>(
+                                 data, input, filter, filter_data, bias, output,
+                                 CpuBackendContext::GetFromContext(context))
+                           : FullyConnectedInt8<kernel_type>(
+                                 data, input, filter, filter_data, bias, output,
+                                 CpuBackendContext::GetFromContext(context));
+#if defined(__riscv_vector)
+          }
+#endif
         }
         break;
       case kTfLiteInt16:
@@ -1972,6 +2167,27 @@ TfLiteStatus EvalFloat(TfLiteContext* context, TfLiteNode* node,
     } else {
       op_params.lhs_cacheable = IsConstantTensor(filter);
       op_params.rhs_cacheable = IsConstantTensor(input);
+#if defined(__riscv_vector)
+      CheckedFullyConnectedIndexing indexing;
+      TF_LITE_ENSURE_OK(
+          context, GetCheckedFullyConnectedIndexing(
+                       context, GetTensorShape(filter), GetTensorShape(output),
+                       &indexing));
+      const bool use_rvv_fully_connected =
+          optimized_ops::rvv::GetRuntimeConfig().fully_connected_enabled &&
+          indexing.batches == 1 && indexing.accum_depth >= 128 &&
+          indexing.output_depth >= 128;
+      if (use_rvv_fully_connected) {
+        optimized_ops::rvv::FullyConnectedF32Threaded(
+            GetTensorData<float>(input), GetTensorData<float>(filter),
+            bias ? GetTensorData<float>(bias) : nullptr, indexing.batches,
+            indexing.accum_depth, indexing.output_depth,
+            output_activation_min, output_activation_max,
+            GetTensorData<float>(output),
+            CpuBackendContext::GetFromContext(context));
+        return kTfLiteOk;
+      }
+#endif
       optimized_ops::FullyConnected(
           op_params, GetTensorShape(input), GetTensorData<float>(input),
           GetTensorShape(filter), GetTensorData<float>(filter),

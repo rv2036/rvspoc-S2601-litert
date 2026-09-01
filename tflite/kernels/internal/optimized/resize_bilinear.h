@@ -28,6 +28,7 @@ limitations under the License.
 #include "tflite/core/c/common.h"
 #include "tflite/kernels/internal/common.h"
 #include "tflite/kernels/internal/compatibility.h"
+#include "tflite/kernels/internal/optimized/rvv/rvv_resize.h"
 #include "tflite/kernels/internal/quantization_util.h"
 #include "tflite/kernels/internal/reference/reference_ops.h"
 #include "tflite/kernels/internal/tensor.h"
@@ -1315,7 +1316,13 @@ inline void ResizeBilinearKernel(const float* input_ptr, int32_t depth,
 #else
 inline void ResizeBilinearKernel(const float* input_ptr, int32 depth,
                                  float scale, float* output_ptr) {
-  for (int32 i = 0; i < depth; i++) {
+  int32 i = 0;
+#if defined(__riscv_vector)
+  i = rvv::ResizeBilinearAccumulateRvv(input_ptr, depth, scale, output_ptr);
+  input_ptr += i;
+  output_ptr += i;
+#endif  // defined(__riscv_vector)
+  for (; i < depth; i++) {
     *output_ptr += *input_ptr * scale;
     output_ptr++;
     input_ptr++;
@@ -1464,7 +1471,14 @@ inline void ResizeBilinearKernel2x2(int32_t x0, int32_t x1, int32_t y0,
         (output + ((x1y0 + x1y1) / 2)) / 2;
   }
 #else
-  for (int ch = 0; ch < depth; ch++) {
+  int ch = 0;
+#if defined(__riscv_vector)
+  ch = rvv::ResizeBilinearKernel2x2Rvv(
+      input_data + Offset(input_shape, batch, y0, x0, 0), input_x_offset,
+      input_y_offset, depth, output_data + Offset(output_shape, batch, y, x, 0),
+      output_x_offset, output_y_offset);
+#endif  // defined(__riscv_vector)
+  for (; ch < depth; ch++) {
     const int32 input_offset = Offset(input_shape, batch, y0, x0, ch);
 
     float x0y0 = input_data[input_offset];

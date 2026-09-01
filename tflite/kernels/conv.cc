@@ -39,6 +39,9 @@ limitations under the License.
 #include "tflite/kernels/internal/optimized/multithreaded_conv.h"
 #endif
 #include "tflite/kernels/internal/optimized/optimized_ops.h"
+#if defined(__riscv_vector)
+#include "tflite/kernels/internal/optimized/rvv/rvv_gemm.h"
+#endif
 #include "tflite/kernels/internal/portable_tensor_utils.h"
 #include "tflite/kernels/internal/reference/conv.h"
 #include "tflite/kernels/internal/reference/integer_ops/conv.h"
@@ -92,6 +95,12 @@ struct OpData {
   // Per channel output multiplier and shift.
   std::vector<int32_t> per_channel_output_multiplier;
   std::vector<int> per_channel_output_shift;
+#if defined(__riscv_vector) && TFLITE_RVV_INT8_PREPARED_RIGHT_SHIFT
+  // VLEN128 signed pointwise requant consumes 16-bit right-shift lanes.
+  // Prepare them once instead of reloading/negating/narrowing int32 shifts
+  // for every seven-pixel output block.
+  std::vector<uint16_t> per_channel_output_right_shift;
+#endif
 
   // The range of the fused activation layer. For example for kNone and
   // uint8_t these would be 0 and 255.
@@ -158,14 +167,15 @@ void Free(TfLiteContext* context, void* buffer) {
 // Naive implementation of transpose for floats. Could be optimized to be more
 // cache friendly, but for now it's a one-time cost on first run, and we would
 // prefer to remove the need to do this at all eventually.
-void TransposeFloatTensor(const TfLiteTensor* input, TfLiteTensor* output) {
+template <typename T>
+void TransposeTensor(const TfLiteTensor* input, TfLiteTensor* output) {
   const int rows = output->dims->data[1];
   const int cols = output->dims->data[0];
-  const float* input_data = GetTensorData<float>(input);
-  float* output_data = GetTensorData<float>(output);
+  const T* input_data = GetTensorData<T>(input);
+  T* output_data = GetTensorData<T>(output);
   for (int i = 0; i < rows; ++i) {
     for (int j = 0; j < cols; ++j) {
-      const float in_value = input_data[i * cols + j];
+      const T in_value = input_data[i * cols + j];
       output_data[j * rows + i] = in_value;
     }
   }
@@ -239,16 +249,46 @@ static TfLiteStatus AllocateTemporaryTensorsIfRequired(
   // implementation we need them as [filter_height, filter_width, input_depth,
   // filter_count]. We get to that format by transposing, and create a temporary
   // buffer to store the results.
-  // This path is only used for float processing, so only create the buffer if
-  // we're running with that data type.
-  data->need_hwcn_weights =
-      input->type == kTfLiteFloat32 && data->supports_multithreaded_kernel;
+  bool needs_transposed_weights = data->supports_multithreaded_kernel;
+  bool can_transpose_weights = input->type == kTfLiteFloat32;
+#if defined(__riscv_vector)
+  // RVV pointwise and small-input-depth direct kernels consume weights in
+  // [filter_elements, output_depth] order. Reuse the persistent HWCN tensor to
+  // transpose constant filters once rather than on every inference.
+  const bool rvv_pointwise_weights =
+      data->groups == 1 && filter->type == input->type &&
+      filter->dims->size == 4 && filter->dims->data[1] == 1 &&
+      filter->dims->data[2] == 1 &&
+      (input->type == kTfLiteFloat32 || input->type == kTfLiteUInt8 ||
+       input->type == kTfLiteInt8);
+  const bool rvv_direct_weights =
+      data->groups == 1 && filter->type == input->type &&
+      filter->dims->size == 4 && filter->dims->data[1] == 3 &&
+      filter->dims->data[2] == 3 && filter->dims->data[3] <= 4 &&
+      params->dilation_width_factor == 1 &&
+      params->dilation_height_factor == 1 &&
+      (input->type == kTfLiteFloat32 || input->type == kTfLiteUInt8 ||
+       input->type == kTfLiteInt8);
+  needs_transposed_weights =
+      needs_transposed_weights || rvv_pointwise_weights || rvv_direct_weights;
+  can_transpose_weights = can_transpose_weights ||
+                          input->type == kTfLiteUInt8 ||
+                          input->type == kTfLiteInt8;
+#endif
+  data->need_hwcn_weights = can_transpose_weights && needs_transposed_weights;
 
   // We don't always need to allocate im2col. It is only used in some versions
   // of the optimized Conv. This test just mimics something that happens inside
   // optimized_ops.h, in order to avoid a DCHECK(!im2col_data).
   data->need_im2col =
       IsIm2ColRequired(input, params, filter, data, is_hybrid, kernel_type);
+#if defined(__riscv_vector)
+  // The small-input-depth direct path reads NHWC input in place and does not
+  // need the large im2col scratch tensor used by the generic GEMM path.
+  if (kernel_type != kReference && rvv_direct_weights) {
+    data->need_im2col = false;
+  }
+#endif
 
   // If im2col_oversized is found to be true, we have to fallback to an
   // execution path (like kReference in float/quantized cases) that doesn't
@@ -508,6 +548,23 @@ TfLiteStatus Prepare(KernelType kernel_type, TfLiteContext* context,
         &data->output_activation_min, &data->output_activation_max,
         data->per_channel_output_multiplier.data(),
         data->per_channel_output_shift.data(), channels_out));
+#if defined(__riscv_vector) && TFLITE_RVV_INT8_PREPARED_RIGHT_SHIFT
+    const bool all_shifts_negative = std::all_of(
+        data->per_channel_output_shift.begin(),
+        data->per_channel_output_shift.end(),
+        [](int shift) { return shift < 0; });
+    if (all_shifts_negative) {
+      data->per_channel_output_right_shift.resize(channels_out);
+      for (int channel = 0; channel < channels_out; ++channel) {
+        const int64_t right_shift =
+            -static_cast<int64_t>(data->per_channel_output_shift[channel]);
+        data->per_channel_output_right_shift[channel] =
+            static_cast<uint16_t>(std::clamp<int64_t>(right_shift, 0, 31));
+      }
+    } else {
+      data->per_channel_output_right_shift.clear();
+    }
+#endif
   }
 
   TfLiteIntArray* output_size = TfLiteIntArrayCreate(4);
@@ -690,7 +747,7 @@ void EvalQuantized(TfLiteContext* context, TfLiteNode* node,
                    TfLiteConvParams* params, OpData* data,
                    const TfLiteTensor* input, const TfLiteTensor* filter,
                    const TfLiteTensor* bias, TfLiteTensor* im2col,
-                   TfLiteTensor* output) {
+                   TfLiteTensor* hwcn_weights, TfLiteTensor* output) {
   auto input_offset = -input->params.zero_point;
   auto filter_offset = -filter->params.zero_point;
   auto output_offset = output->params.zero_point;
@@ -747,6 +804,68 @@ void EvalQuantized(TfLiteContext* context, TfLiteNode* node,
   op_params.output_shift = -data->output_shift;
   op_params.quantized_activation_min = data->output_activation_min;
   op_params.quantized_activation_max = data->output_activation_max;
+#if defined(__riscv_vector)
+  const RuntimeShape filter_shape = GetTensorShape(filter);
+  const bool use_rvv_direct =
+      optimized_ops::rvv::GetRuntimeConfig().direct_enabled &&
+      effective_kernel_type != kReference && data->groups == 1 &&
+      filter->type == kTfLiteUInt8 && hwcn_weights != nullptr &&
+      filter_shape.DimensionsCount() == 4 && filter_shape.Dims(1) == 3 &&
+      filter_shape.Dims(2) == 3 && filter_shape.Dims(3) <= 4 &&
+      params->dilation_width_factor == 1 && params->dilation_height_factor == 1;
+  if (use_rvv_direct) {
+    const int batches = GetTensorShape(input).Dims(0);
+    const int input_height = GetTensorShape(input).Dims(1);
+    const int input_width = GetTensorShape(input).Dims(2);
+    const int input_depth = GetTensorShape(input).Dims(3);
+    const int output_height = GetTensorShape(output).Dims(1);
+    const int output_width = GetTensorShape(output).Dims(2);
+    const int output_depth = GetTensorShape(output).Dims(3);
+    const optimized_ops::rvv::DirectConv2DParams rvv_params{
+        input_height,         input_width,          input_depth,
+        output_height,        output_width,         output_depth,
+        filter_shape.Dims(1), filter_shape.Dims(2), params->stride_height,
+        params->stride_width, data->padding.height, data->padding.width};
+    const int input_batch_size = input_height * input_width * input_depth;
+    const int output_batch_size = output_height * output_width * output_depth;
+    const uint8_t* input_data = GetTensorData<uint8_t>(input);
+    uint8_t* output_data = GetTensorData<uint8_t>(output);
+    for (int batch = 0; batch < batches; ++batch) {
+      optimized_ops::rvv::DirectConv2DUInt8Threaded(
+          rvv_params, input_data + batch * input_batch_size,
+          GetTensorData<uint8_t>(hwcn_weights), GetTensorData<int32_t>(bias),
+          op_params.input_offset, op_params.weights_offset,
+          op_params.output_multiplier, op_params.output_shift,
+          op_params.output_offset, op_params.quantized_activation_min,
+          op_params.quantized_activation_max,
+          output_data + batch * output_batch_size,
+          CpuBackendContext::GetFromContext(context));
+    }
+    return;
+  }
+  const bool use_rvv_pointwise =
+      optimized_ops::rvv::GetRuntimeConfig().pointwise_enabled &&
+      effective_kernel_type != kReference && data->groups == 1 &&
+      filter->type == kTfLiteUInt8 && hwcn_weights != nullptr &&
+      filter_shape.DimensionsCount() == 4 && filter_shape.Dims(1) == 1 &&
+      filter_shape.Dims(2) == 1 && params->stride_width == 1 &&
+      params->stride_height == 1 && params->dilation_width_factor == 1 &&
+      params->dilation_height_factor == 1;
+  if (use_rvv_pointwise) {
+    const int input_depth = GetTensorShape(input).Dims(3);
+    const int output_depth = GetTensorShape(output).Dims(3);
+    const int pixel_count = GetTensorShape(output).FlatSize() / output_depth;
+    optimized_ops::rvv::PointwiseConvUInt8Threaded(
+        GetTensorData<uint8_t>(input), GetTensorData<uint8_t>(hwcn_weights),
+        GetTensorData<int32_t>(bias), pixel_count, input_depth, output_depth,
+        op_params.input_offset, op_params.weights_offset,
+        op_params.output_multiplier, op_params.output_shift,
+        op_params.output_offset, op_params.quantized_activation_min,
+        op_params.quantized_activation_max, GetTensorData<uint8_t>(output),
+        CpuBackendContext::GetFromContext(context));
+    return;
+  }
+#endif
   switch (effective_kernel_type) {
     case kReference: {
       reference_ops::Conv(
@@ -780,7 +899,7 @@ void EvalQuantizedPerChannel(TfLiteContext* context, TfLiteNode* node,
                              const TfLiteTensor* input,
                              const TfLiteTensor* filter,
                              const TfLiteTensor* bias, TfLiteTensor* output,
-                             TfLiteTensor* im2col) {
+                             TfLiteTensor* im2col, TfLiteTensor* hwcn_weights) {
   ConvParams op_params;
   op_params.input_offset = -input->params.zero_point;
   op_params.output_offset = output->params.zero_point;
@@ -818,6 +937,76 @@ void EvalQuantizedPerChannel(TfLiteContext* context, TfLiteNode* node,
   } else {
     filter_data = GetTensorData<int8_t>(filter);
   }
+
+#if defined(__riscv_vector)
+  const RuntimeShape filter_shape = GetTensorShape(filter);
+  const bool use_rvv_direct =
+      optimized_ops::rvv::GetRuntimeConfig().direct_enabled &&
+      effective_kernel_type != kReference && data->groups == 1 &&
+      filter->type == kTfLiteInt8 && hwcn_weights != nullptr &&
+      filter_shape.DimensionsCount() == 4 && filter_shape.Dims(1) == 3 &&
+      filter_shape.Dims(2) == 3 && filter_shape.Dims(3) <= 4 &&
+      params->dilation_width_factor == 1 && params->dilation_height_factor == 1;
+  if (use_rvv_direct) {
+    const int batches = GetTensorShape(input).Dims(0);
+    const int input_height = GetTensorShape(input).Dims(1);
+    const int input_width = GetTensorShape(input).Dims(2);
+    const int input_depth = GetTensorShape(input).Dims(3);
+    const int output_height = GetTensorShape(output).Dims(1);
+    const int output_width = GetTensorShape(output).Dims(2);
+    const int output_depth = GetTensorShape(output).Dims(3);
+    const optimized_ops::rvv::DirectConv2DParams rvv_params{
+        input_height,         input_width,          input_depth,
+        output_height,        output_width,         output_depth,
+        filter_shape.Dims(1), filter_shape.Dims(2), params->stride_height,
+        params->stride_width, data->padding.height, data->padding.width};
+    const int input_batch_size = input_height * input_width * input_depth;
+    const int output_batch_size = output_height * output_width * output_depth;
+    const int8_t* input_data = GetTensorData<int8_t>(input);
+    int8_t* output_data = GetTensorData<int8_t>(output);
+    for (int batch = 0; batch < batches; ++batch) {
+      optimized_ops::rvv::DirectConv2DInt8Threaded(
+          rvv_params, input_data + batch * input_batch_size,
+          GetTensorData<int8_t>(hwcn_weights), GetTensorData<int32_t>(bias),
+          op_params.input_offset, data->per_channel_output_multiplier.data(),
+          data->per_channel_output_shift.data(), op_params.output_offset,
+          op_params.quantized_activation_min,
+          op_params.quantized_activation_max,
+          output_data + batch * output_batch_size,
+          CpuBackendContext::GetFromContext(context));
+    }
+    return;
+  }
+  const bool use_rvv_pointwise =
+      optimized_ops::rvv::GetRuntimeConfig().pointwise_enabled &&
+      effective_kernel_type != kReference && data->groups == 1 &&
+      filter->type == kTfLiteInt8 && hwcn_weights != nullptr &&
+      filter_shape.DimensionsCount() == 4 && filter_shape.Dims(1) == 1 &&
+      filter_shape.Dims(2) == 1 && params->stride_width == 1 &&
+      params->stride_height == 1 && params->dilation_width_factor == 1 &&
+      params->dilation_height_factor == 1;
+  if (use_rvv_pointwise) {
+    const int input_depth = GetTensorShape(input).Dims(3);
+    const int output_depth = GetTensorShape(output).Dims(3);
+    const int pixel_count = GetTensorShape(output).FlatSize() / output_depth;
+    optimized_ops::rvv::PointwiseConvInt8Threaded(
+        GetTensorData<int8_t>(input), GetTensorData<int8_t>(hwcn_weights),
+        GetTensorData<int32_t>(bias),
+        data->per_channel_output_multiplier.data(),
+        data->per_channel_output_shift.data(),
+#if TFLITE_RVV_INT8_PREPARED_RIGHT_SHIFT
+        data->per_channel_output_right_shift.empty()
+            ? nullptr
+            : data->per_channel_output_right_shift.data(),
+#endif
+        pixel_count, input_depth,
+        output_depth, op_params.input_offset, /*filter_offset=*/0,
+        op_params.output_offset, op_params.quantized_activation_min,
+        op_params.quantized_activation_max, GetTensorData<int8_t>(output),
+        CpuBackendContext::GetFromContext(context));
+    return;
+  }
+#endif
 
   switch (effective_kernel_type) {
     case kReference: {
@@ -1000,6 +1189,62 @@ void EvalFloat(TfLiteContext* context, TfLiteNode* node,
   op_params.dilation_height_factor = params->dilation_height_factor;
   op_params.float_activation_min = output_activation_min;
   op_params.float_activation_max = output_activation_max;
+#if defined(__riscv_vector)
+  const RuntimeShape filter_shape = GetTensorShape(filter);
+  const bool use_rvv_direct =
+      optimized_ops::rvv::GetRuntimeConfig().direct_enabled &&
+      effective_kernel_type != kReference && data->groups == 1 &&
+      hwcn_weights != nullptr && filter_shape.DimensionsCount() == 4 &&
+      filter_shape.Dims(1) == 3 && filter_shape.Dims(2) == 3 &&
+      filter_shape.Dims(3) <= 4 && params->dilation_width_factor == 1 &&
+      params->dilation_height_factor == 1;
+  if (use_rvv_direct) {
+    const int batches = GetTensorShape(input).Dims(0);
+    const int input_height = GetTensorShape(input).Dims(1);
+    const int input_width = GetTensorShape(input).Dims(2);
+    const int input_depth = GetTensorShape(input).Dims(3);
+    const int output_height = GetTensorShape(output).Dims(1);
+    const int output_width = GetTensorShape(output).Dims(2);
+    const int output_depth = GetTensorShape(output).Dims(3);
+    const optimized_ops::rvv::DirectConv2DParams rvv_params{
+        input_height,         input_width,          input_depth,
+        output_height,        output_width,         output_depth,
+        filter_shape.Dims(1), filter_shape.Dims(2), params->stride_height,
+        params->stride_width, data->padding.height, data->padding.width};
+    const int input_batch_size = input_height * input_width * input_depth;
+    const int output_batch_size = output_height * output_width * output_depth;
+    const float* input_data = GetTensorData<float>(input);
+    float* output_data = GetTensorData<float>(output);
+    for (int batch = 0; batch < batches; ++batch) {
+      optimized_ops::rvv::DirectConv2DF32Threaded(
+          rvv_params, input_data + batch * input_batch_size,
+          GetTensorData<float>(hwcn_weights), GetTensorData<float>(bias),
+          output_activation_min, output_activation_max,
+          output_data + batch * output_batch_size,
+          CpuBackendContext::GetFromContext(context));
+    }
+    return;
+  }
+  const bool use_rvv_pointwise =
+      optimized_ops::rvv::GetRuntimeConfig().pointwise_enabled &&
+      effective_kernel_type == kGenericOptimized && data->groups == 1 &&
+      hwcn_weights != nullptr && filter_shape.DimensionsCount() == 4 &&
+      filter_shape.Dims(1) == 1 && filter_shape.Dims(2) == 1 &&
+      params->stride_width == 1 && params->stride_height == 1 &&
+      params->dilation_width_factor == 1 && params->dilation_height_factor == 1;
+  if (use_rvv_pointwise) {
+    const int input_depth = GetTensorShape(input).Dims(3);
+    const int output_depth = GetTensorShape(output).Dims(3);
+    const int pixel_count = GetTensorShape(output).FlatSize() / output_depth;
+    optimized_ops::rvv::PointwiseConvF32Threaded(
+        GetTensorData<float>(input), GetTensorData<float>(hwcn_weights),
+        GetTensorData<float>(bias), pixel_count, input_depth, output_depth,
+        output_activation_min, output_activation_max,
+        GetTensorData<float>(output),
+        CpuBackendContext::GetFromContext(context));
+    return;
+  }
+#endif
   switch (effective_kernel_type) {
     case kReference: {
       reference_ops::Conv(op_params, GetTensorShape(input),
@@ -1294,7 +1539,72 @@ TfLiteStatus EvalImpl(TfLiteContext* context, TfLiteNode* node) {
           : nullptr;
 
   if (data->need_hwcn_weights && !data->have_weights_been_transposed) {
-    TransposeFloatTensor(filter, hwcn_weights);
+    if (filter->type == kTfLiteFloat32) {
+      bool panel_packed = false;
+#if defined(__riscv_vector)
+      if (kernel_type == kGenericOptimized && data->groups == 1 &&
+          params->stride_width == 1 && params->stride_height == 1 &&
+          params->dilation_width_factor == 1 &&
+          params->dilation_height_factor == 1 && filter->dims->size == 4 &&
+          filter->dims->data[1] == 1 && filter->dims->data[2] == 1) {
+        const int input_depth = filter->dims->data[3];
+        const int output_depth = filter->dims->data[0];
+        const int pixel_count =
+            GetTensorShape(output).FlatSize() / output_depth;
+        if (optimized_ops::rvv::UsePointwiseF32PanelPack(
+                pixel_count, input_depth, output_depth)) {
+          optimized_ops::rvv::PackPointwiseWeightsPanel(
+              GetTensorData<float>(filter), output_depth, input_depth,
+              optimized_ops::rvv::PointwiseF32PanelChannels(),
+              GetTensorData<float>(hwcn_weights));
+          panel_packed = true;
+        }
+      }
+#endif
+      if (!panel_packed) TransposeTensor<float>(filter, hwcn_weights);
+    } else if (filter->type == kTfLiteUInt8) {
+      bool panel_packed = false;
+#if defined(__riscv_vector)
+      if (kernel_type != kReference && data->groups == 1 &&
+          params->stride_width == 1 && params->stride_height == 1 &&
+          params->dilation_width_factor == 1 &&
+          params->dilation_height_factor == 1 && filter->dims->size == 4 &&
+          filter->dims->data[1] == 1 && filter->dims->data[2] == 1) {
+        const int input_depth = filter->dims->data[3];
+        const int output_depth = filter->dims->data[0];
+        if (optimized_ops::rvv::UsePointwiseQuantPanelPack(
+                input_depth, output_depth)) {
+          optimized_ops::rvv::PackPointwiseWeightsPanel(
+              GetTensorData<uint8_t>(filter), output_depth, input_depth,
+              optimized_ops::rvv::PointwiseQuantPanelChannels(),
+              GetTensorData<uint8_t>(hwcn_weights));
+          panel_packed = true;
+        }
+      }
+#endif
+      if (!panel_packed) TransposeTensor<uint8_t>(filter, hwcn_weights);
+    } else if (filter->type == kTfLiteInt8) {
+      bool panel_packed = false;
+#if defined(__riscv_vector)
+      if (kernel_type != kReference && data->groups == 1 &&
+          params->stride_width == 1 && params->stride_height == 1 &&
+          params->dilation_width_factor == 1 &&
+          params->dilation_height_factor == 1 && filter->dims->size == 4 &&
+          filter->dims->data[1] == 1 && filter->dims->data[2] == 1) {
+        const int input_depth = filter->dims->data[3];
+        const int output_depth = filter->dims->data[0];
+        if (optimized_ops::rvv::UsePointwiseQuantPanelPack(
+                input_depth, output_depth)) {
+          optimized_ops::rvv::PackPointwiseWeightsPanel(
+              GetTensorData<int8_t>(filter), output_depth, input_depth,
+              optimized_ops::rvv::PointwiseQuantPanelChannels(),
+              GetTensorData<int8_t>(hwcn_weights));
+          panel_packed = true;
+        }
+      }
+#endif
+      if (!panel_packed) TransposeTensor<int8_t>(filter, hwcn_weights);
+    }
     data->have_weights_been_transposed = true;
   }
 
@@ -1326,11 +1636,12 @@ TfLiteStatus EvalImpl(TfLiteContext* context, TfLiteNode* node) {
       break;
     case kTfLiteUInt8:
       EvalQuantized<kernel_type>(context, node, params, data, input, filter,
-                                 bias, im2col, output);
+                                 bias, im2col, hwcn_weights, output);
       break;
     case kTfLiteInt8:
       EvalQuantizedPerChannel<kernel_type>(context, node, params, data, input,
-                                           filter, bias, output, im2col);
+                                           filter, bias, output, im2col,
+                                           hwcn_weights);
       break;
     case kTfLiteInt16:
       EvalQuantizedPerChannel16x8<kernel_type>(

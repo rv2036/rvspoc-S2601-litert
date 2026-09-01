@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <algorithm>
 
+#include "tflite/kernels/internal/optimized/rvv/rvv_elementwise.h"
 #include "ruy/profiler/instrumentation.h"  // from @ruy
 #include "tflite/kernels/internal/compatibility.h"
 #include "tflite/kernels/internal/cppmath.h"
@@ -109,6 +110,11 @@ inline void MaxPool(const PoolParams& params, const RuntimeShape& input_shape,
                 vst1_s8(acc + channel, acc_reg);
               }
 #endif
+#if defined(__riscv_vector)
+              channel = optimized_ops::rvv::MaxPoolAccumulateInt8(tranche_depth,
+                                                   input_channel_ptr, acc);
+              input_channel_ptr += channel;
+#endif  // defined(__riscv_vector)
               for (; channel < tranche_depth; ++channel) {
                 acc[channel] = std::max(acc[channel], *input_channel_ptr++);
               }
@@ -132,6 +138,12 @@ inline void MaxPool(const PoolParams& params, const RuntimeShape& input_shape,
             vst1_s8(output_ptr + channel, a);
           }
 #endif
+#if defined(__riscv_vector)
+          channel = optimized_ops::rvv::ClampStoreInt8(tranche_depth, acc,
+                                        params.quantized_activation_min,
+                                        params.quantized_activation_max,
+                                        output_ptr);
+#endif  // defined(__riscv_vector)
           for (; channel < tranche_depth; ++channel) {
             int8_t a = acc[channel];
             a = std::max<int8_t>(a, params.quantized_activation_min);
@@ -233,6 +245,11 @@ inline bool AveragePool(const PoolParams& params,
                 }
               }
 #endif
+#if defined(__riscv_vector)
+              channel = optimized_ops::rvv::AveragePoolAccumulateInt8(tranche_depth,
+                                                       input_channel_ptr, acc);
+              input_channel_ptr += channel;
+#endif  // defined(__riscv_vector)
               for (; channel < tranche_depth; ++channel) {
                 acc[channel] += *input_channel_ptr++;
               }
@@ -257,6 +274,12 @@ inline bool AveragePool(const PoolParams& params,
             vst1_s8(output_ptr + channel, buf8);
           }
 #endif
+#if defined(__riscv_vector)
+          channel = optimized_ops::rvv::AveragePoolFinalizeInt8(
+              tranche_depth, acc, filter_count,
+              params.quantized_activation_min,
+              params.quantized_activation_max, output_ptr);
+#endif  // defined(__riscv_vector)
           for (; channel < tranche_depth; ++channel) {
             int16_t a = acc[channel] > 0
                             ? (acc[channel] + filter_count / 2) / filter_count

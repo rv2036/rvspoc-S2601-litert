@@ -53,8 +53,12 @@ limitations under the License.
 #include "tflite/kernels/cpu_backend_threadpool.h"
 #include "tflite/kernels/internal/cppmath.h"
 #include "tflite/kernels/internal/optimized/im2col_utils.h"
+#include "tflite/kernels/internal/optimized/rvv/rvv_activation.h"
+#include "tflite/kernels/internal/optimized/rvv/rvv_shuffled_fc.h"
+#include "tflite/kernels/internal/optimized/rvv/rvv_elementwise.h"
 #include "tflite/kernels/internal/optimized/neon_check.h"
 #include "tflite/kernels/internal/optimized/optimized_ops_utils.h"
+#include "tflite/kernels/internal/optimized/rvv/rvv_common.h"
 #include "tflite/kernels/internal/quantization_util.h"
 #include "tflite/kernels/internal/reference/reference_ops.h"
 #include "tflite/kernels/internal/strided_slice_logic.h"
@@ -615,6 +619,14 @@ inline void ShuffledFullyConnectedWorkerImpl(
     return;
   }
 #else
+#if defined(__riscv_vector)
+  if (rvv::ShuffledFullyConnectedWorkerImplRvv(
+          shuffled_input_workspace_data, shuffled_weights_data, batches,
+          output_depth, output_stride, accum_depth, bias_data,
+          output_multiplier, output_shift, output_data)) {
+    return;
+  }
+#endif  // defined(__riscv_vector)
   if (batches == 1) {
     int16_t* output_ptr = output_data;
     // Shuffled weights have had their sign bit (0x80) pre-flipped (xor'd)
@@ -1478,6 +1490,22 @@ inline void AddElementwise(int size, const ArithmeticParams& params,
                            float* output_data) {
   int i = 0;
 
+#if defined(__riscv_vector)
+  static const bool rvv_f32_add_enabled =
+      rvv::ReadRuntimeInt("TFLITE_RVV_F32_ADD", 1) != 0;
+  if (rvv_f32_add_enabled) {
+    while (i < size) {
+      const size_t vl = __riscv_vsetvl_e32m8(static_cast<size_t>(size - i));
+      vfloat32m8_t sum = __riscv_vfadd_vv_f32m8(
+          __riscv_vle32_v_f32m8(input1_data + i, vl),
+          __riscv_vle32_v_f32m8(input2_data + i, vl), vl);
+      sum = __riscv_vfmax_vf_f32m8(sum, params.float_activation_min, vl);
+      sum = __riscv_vfmin_vf_f32m8(sum, params.float_activation_max, vl);
+      __riscv_vse32_v_f32m8(output_data + i, sum, vl);
+      i += static_cast<int>(vl);
+    }
+  }
+#endif  // defined(__riscv_vector)
 #ifdef USE_NEON
   const auto activation_min = vdupq_n_f32(params.float_activation_min);
   const auto activation_max = vdupq_n_f32(params.float_activation_max);
@@ -1545,6 +1573,38 @@ inline void AddElementwise(int size, const ArithmeticParams& params,
   TFLITE_DCHECK_GT(params.input2_offset, -256);
   TFLITE_DCHECK_LT(params.input1_offset, 256);
   TFLITE_DCHECK_LT(params.input2_offset, 256);
+#if defined(__riscv_vector) && !TFLITE_SINGLE_ROUNDING
+  const unsigned long previous_rounding_mode = rvv::SetRvvRoundToNearestUp();
+  while (i < size) {
+    const size_t vl = __riscv_vsetvl_e8m1(static_cast<size_t>(size - i));
+    vint32m4_t input1 =
+        __riscv_vreinterpret_v_u32m4_i32m4(__riscv_vzext_vf4_u32m4(
+            __riscv_vle8_v_u8m1(input1_data + i, vl), vl));
+    vint32m4_t input2 =
+        __riscv_vreinterpret_v_u32m4_i32m4(__riscv_vzext_vf4_u32m4(
+            __riscv_vle8_v_u8m1(input2_data + i, vl), vl));
+    input1 = __riscv_vadd_vx_i32m4(input1, params.input1_offset, vl);
+    input2 = __riscv_vadd_vx_i32m4(input2, params.input2_offset, vl);
+    input1 = __riscv_vsll_vx_i32m4(input1, params.left_shift, vl);
+    input2 = __riscv_vsll_vx_i32m4(input2, params.left_shift, vl);
+    input1 = rvv::MultiplyByQuantizedMultiplierExactRvv(
+        input1, params.input1_multiplier, params.input1_shift, vl);
+    input2 = rvv::MultiplyByQuantizedMultiplierExactRvv(
+        input2, params.input2_multiplier, params.input2_shift, vl);
+    vint32m4_t sum = __riscv_vadd_vv_i32m4(input1, input2, vl);
+    sum = rvv::MultiplyByQuantizedMultiplierExactRvv(
+        sum, params.output_multiplier, params.output_shift, vl);
+    sum = __riscv_vadd_vx_i32m4(sum, params.output_offset, vl);
+    sum = __riscv_vmax_vx_i32m4(sum, params.quantized_activation_min, vl);
+    sum = __riscv_vmin_vx_i32m4(sum, params.quantized_activation_max, vl);
+    const vuint16m2_t half = __riscv_vnclipu_wx_u16m2(
+        __riscv_vreinterpret_v_i32m4_u32m4(sum), 0, vl);
+    __riscv_vse8_v_u8m1(output_data + i,
+                        __riscv_vnclipu_wx_u8m1(half, 0, vl), vl);
+    i += static_cast<int>(vl);
+  }
+  rvv::RestoreRvvRoundingMode(previous_rounding_mode);
+#endif  // defined(__riscv_vector) && !TFLITE_SINGLE_ROUNDING
 #ifdef USE_NEON
   const uint8x8_t output_activation_min_vector =
       vdup_n_u8(params.quantized_activation_min);
@@ -1943,6 +2003,11 @@ inline void MulElementwise(int size, const ArithmeticParams& params,
   }
 #endif  // NEON
 
+#if defined(__riscv_vector)
+  i = rvv::MulElementwiseF32(size, input1_data, input2_data,
+                             output_activation_min, output_activation_max,
+                             output_data);
+#endif  // defined(__riscv_vector)
   for (; i < size; i++) {
     auto x = input1_data[i] * input2_data[i];
     output_data[i] = ActivationFunctionWithMinMax(x, output_activation_min,
@@ -2170,6 +2235,13 @@ inline void MulElementwise(int size, const ArithmeticParams& params,
   }
 #endif  // NEON
 
+#if defined(__riscv_vector)
+  i = rvv::MulElementwiseQuantized<uint8_t>(
+      size, input1_data, input2_data, params.input1_offset,
+      params.input2_offset, params.output_offset, params.output_multiplier,
+      params.output_shift, params.quantized_activation_min,
+      params.quantized_activation_max, output_data);
+#endif  // defined(__riscv_vector)
   for (; i < size; ++i) {
     const int32_t input1_val = params.input1_offset + input1_data[i];
     const int32_t input2_val = params.input2_offset + input2_data[i];
@@ -2281,6 +2353,11 @@ inline void MulSimpleBroadcast(int size, const ArithmeticParams& params,
   }
 #endif  // NEON
 
+#if defined(__riscv_vector)
+  i = rvv::MulScalarBroadcastF32(size, input2_data, broadcast_value,
+                                 params.float_activation_min,
+                                 params.float_activation_max, output_data);
+#endif  // defined(__riscv_vector)
   for (; i < size; ++i) {
     float x = broadcast_value * input2_data[i];
     output_data[i] = ActivationFunctionWithMinMax(
@@ -2891,6 +2968,22 @@ inline void LstmCell(
       output_activ_data_ptr += 8;
     }
 #endif
+#if defined(__riscv_vector)
+    {
+      const int done = rvv::LstmCellInt16Rvv<StateIntegerBits>(
+          input_gate_input_ptr, input_modulation_gate_input_ptr,
+          forget_gate_input_ptr, output_gate_input_ptr, prev_state_ptr,
+          output_depth - c, output_state_data_ptr, output_activ_data_ptr);
+      c += done;
+      input_gate_input_ptr += done;
+      input_modulation_gate_input_ptr += done;
+      forget_gate_input_ptr += done;
+      output_gate_input_ptr += done;
+      prev_state_ptr += done;
+      output_state_data_ptr += done;
+      output_activ_data_ptr += done;
+    }
+#endif  // defined(__riscv_vector)
     for (; c < output_depth; ++c) {
       // Define the fixed-point data types that we will use here. All use
       // int16_t as the underlying integer type i.e. all are 16-bit fixed-point.
@@ -3577,6 +3670,15 @@ inline void Softmax(const SoftmaxParams& params,
   const int32_t clamp_max = std::numeric_limits<Out>::max();
   const int32_t clamp_min = std::numeric_limits<Out>::min();
   for (int i = 0; i < excluding_last_dim; ++i) {
+#if defined(__riscv_vector)
+    if (rvv::SoftmaxRowRvv<In, Out>(input_data, last_dim, params.table,
+                                    params.scale, params.zero_point,
+                                    output_data)) {
+      input_data += last_dim;
+      output_data += last_dim;
+      continue;
+    }
+#endif  // defined(__riscv_vector)
     int32_t max_val = std::numeric_limits<In>::min();
     // Find max quantized value.
     for (int j = 0; j < last_dim; ++j) {
@@ -4066,6 +4168,15 @@ inline void Logistic(const LogisticParams& params,
     }
   }
 #endif
+#if defined(__riscv_vector)
+  {
+    const int done = rvv::LogisticInt16Rvv(input_data_ptr, flat_size - c,
+                                           output_data_ptr);
+    c += done;
+    input_data_ptr += done;
+    output_data_ptr += done;
+  }
+#endif  // defined(__riscv_vector)
 
   {
     // F0 uses 0 integer bits, range [-1, 1].
@@ -4239,6 +4350,15 @@ inline void Tanh(const TanhParams& params, const RuntimeShape& input_shape,
     }
   }
 #endif
+#if defined(__riscv_vector)
+  {
+    const int done = rvv::TanhInt16Rvv(input_data_ptr, flat_size - c,
+                                       input_left_shift, output_data_ptr);
+    c += done;
+    input_data_ptr += done;
+    output_data_ptr += done;
+  }
+#endif  // defined(__riscv_vector)
 
   {
     // F0 uses 0 integer bits, range [-1, 1].
@@ -5824,6 +5944,15 @@ inline void Requantize<uint8_t, int8_t>(const uint8_t* input_data, int32_t size,
   static constexpr int32_t kMinOutput = std::numeric_limits<int8_t>::min();
   static constexpr int32_t kMaxOutput = std::numeric_limits<int8_t>::max();
 
+#if defined(__riscv_vector) && !TFLITE_SINGLE_ROUNDING
+  if (rvv::GetRuntimeConfig().quantize_requant_enabled) {
+    rvv::RequantizeUInt8ToInt8ExactRvv(
+        input_data, size, -input_zeropoint, effective_scale_multiplier,
+        effective_scale_shift, output_zeropoint, output_data);
+    return;
+  }
+#endif
+
   int i = 0;
 #ifdef USE_NEON
   // Constants.
@@ -5901,6 +6030,15 @@ inline void Requantize<int8_t, int8_t>(const int8_t* input_data, int32_t size,
 
   static constexpr int32_t kMinOutput = std::numeric_limits<int8_t>::min();
   static constexpr int32_t kMaxOutput = std::numeric_limits<int8_t>::max();
+
+#if defined(__riscv_vector) && !TFLITE_SINGLE_ROUNDING
+  if (rvv::GetRuntimeConfig().quantize_requant_enabled) {
+    rvv::RequantizeInt8ToInt8ExactRvv(
+        input_data, size, -input_zeropoint, effective_scale_multiplier,
+        effective_scale_shift, output_zeropoint, output_data);
+    return;
+  }
+#endif
 
   int i = 0;
 #ifdef USE_NEON
@@ -6107,6 +6245,9 @@ inline void HardSwish(const RuntimeShape& input_shape, const float* input_data,
     vst1q_f32(output_data + i, product);
   }
 #endif
+#if defined(__riscv_vector)
+  i = rvv::HardSwishF32(size, input_data, output_data);
+#endif  // defined(__riscv_vector)
   for (; i < size; i++) {
     const float in = input_data[i];
     output_data[i] =
@@ -6400,6 +6541,10 @@ inline void Dequantize(const tflite::DequantizationParams& op_params,
     vst1q_f32(output_data + i + 4, result_high);
   }
 #endif  // NEON
+#if defined(__riscv_vector)
+  i = rvv::DequantizeRvv<uint8_t>(flat_size, input_data, zero_point, scale,
+                                  output_data);
+#endif  // defined(__riscv_vector)
   for (; i < flat_size; ++i) {
     const int32_t val = input_data[i];
     const float result = static_cast<float>(scale * (val - zero_point));
@@ -6439,6 +6584,10 @@ inline void Dequantize(const tflite::DequantizationParams& op_params,
     vst1q_f32(output_data + i + 4, result_high);
   }
 #endif  // NEON
+#if defined(__riscv_vector)
+  i = rvv::DequantizeRvv<int8_t>(flat_size, input_data, zero_point, scale,
+                                 output_data);
+#endif  // defined(__riscv_vector)
   for (; i < flat_size; ++i) {
     const int32_t val = input_data[i];
     const float result = static_cast<float>(scale * (val - zero_point));
@@ -6891,6 +7040,14 @@ inline void Tanh16bitPrecision(const TanhParams& params,
                            masks_clamp_2_3);
   }
 #endif  // GEMMLOWP_NEON
+#if defined(__riscv_vector)
+  c += rvv::Activation16bitPrecisionRvv<uint8_t, /*kIsTanh=*/true,
+                                        /*kResultShift=*/8,
+                                        /*kInclusiveRange=*/false>(
+      input_data + c, size - c, input_zero_point, input_range_radius,
+      static_cast<int16_t>(input_multiplier), input_left_shift,
+      static_cast<int16_t>(output_zero_point), output_data + c);
+#endif  // defined(__riscv_vector)
   // Leftover loop: handle one value at a time with scalar code.
   for (; c < size; ++c) {
     const uint8_t input_val_u8 = input_data[c];
@@ -6987,6 +7144,14 @@ inline void Tanh16bitPrecision(const TanhParams& params,
                            masks_clamp_2_3);
   }
 #endif  // GEMMLOWP_NEON
+#if defined(__riscv_vector)
+  c += rvv::Activation16bitPrecisionRvv<int8_t, /*kIsTanh=*/true,
+                                        /*kResultShift=*/8,
+                                        /*kInclusiveRange=*/true>(
+      input_data + c, size - c, input_zero_point, input_range_radius,
+      static_cast<int16_t>(input_multiplier), input_left_shift,
+      int16_t{0}, output_data + c);
+#endif  // defined(__riscv_vector)
   // Leftover loop: handle one value at a time with scalar code.
   for (; c < size; ++c) {
     const int8_t input_val_s8 = input_data[c];
@@ -7080,6 +7245,14 @@ inline void Logistic16bitPrecision(const LogisticParams& params,
                            masks_clamp_2_3);
   }
 #endif  // GEMMLOWP_NEON
+#if defined(__riscv_vector)
+  c += rvv::Activation16bitPrecisionRvv<uint8_t, /*kIsTanh=*/false,
+                                        /*kResultShift=*/7,
+                                        /*kInclusiveRange=*/false>(
+      input_data + c, size - c, input_zero_point, input_range_radius,
+      static_cast<int16_t>(input_multiplier), input_left_shift,
+      int16_t{0}, output_data + c);
+#endif  // defined(__riscv_vector)
   // Leftover loop: handle one value at a time with scalar code.
   for (; c < size; ++c) {
     const uint8_t input_val_u8 = input_data[c];
@@ -7185,6 +7358,14 @@ inline void Logistic16bitPrecision(const LogisticParams& params,
                            masks_clamp_2_3);
   }
 #endif  // GEMMLOWP_NEON
+#if defined(__riscv_vector)
+  c += rvv::Activation16bitPrecisionRvv<int8_t, /*kIsTanh=*/false,
+                                        /*kResultShift=*/7,
+                                        /*kInclusiveRange=*/false>(
+      input_data + c, size - c, input_zero_point, input_range_radius,
+      static_cast<int16_t>(input_multiplier), input_left_shift,
+      static_cast<int16_t>(-output_zero_point), output_data + c);
+#endif  // defined(__riscv_vector)
   // Leftover loop: handle one value at a time with scalar code.
   for (; c < size; ++c) {
     const int8_t input_val_s8 = input_data[c];
@@ -7241,6 +7422,9 @@ inline void MaximumElementwise(int size, const ArithmeticParams& params,
     vst1q_s8(output_data + i, max_data);
   }
 #endif  // USE_NEON
+#if defined(__riscv_vector)
+  i = rvv::MaximumElementwiseInt8(size, input1_data, input2_data, output_data);
+#endif  // defined(__riscv_vector)
   for (; i < size; ++i) {
     const int8_t input1_val = input1_data[i];
     const int8_t input2_val = input2_data[i];
@@ -7264,6 +7448,10 @@ inline void MaximumScalarBroadcast(int size, const ArithmeticParams& params,
     vst1q_s8(output_data + i, max_data);
   }
 #endif  // USE_NEON
+#if defined(__riscv_vector)
+  i = rvv::MaximumScalarBroadcastInt8(size, input2_data, input1_data,
+                                 output_data);
+#endif  // defined(__riscv_vector)
   for (; i < size; ++i) {
     const int8_t input2_val = input2_data[i];
     output_data[i] = std::max(input1_data, input2_val);
@@ -7285,6 +7473,9 @@ inline void MinimumElementwise(int size, const ArithmeticParams& params,
     vst1q_s8(output_data + i, min_data);
   }
 #endif  // USE_NEON
+#if defined(__riscv_vector)
+  i = rvv::MinimumElementwiseInt8(size, input1_data, input2_data, output_data);
+#endif  // defined(__riscv_vector)
   for (; i < size; ++i) {
     const int8_t input1_val = input1_data[i];
     const int8_t input2_val = input2_data[i];
@@ -7308,6 +7499,10 @@ inline void MinimumScalarBroadcast(int size, const ArithmeticParams& params,
     vst1q_s8(output_data + i, min_data);
   }
 #endif  // USE_NEON
+#if defined(__riscv_vector)
+  i = rvv::MinimumScalarBroadcastInt8(size, input2_data, input1_data,
+                                 output_data);
+#endif  // defined(__riscv_vector)
   for (; i < size; ++i) {
     const int8_t input2_val = input2_data[i];
     output_data[i] = std::min(input1_data, input2_val);
@@ -7435,6 +7630,9 @@ inline void PReluScalarBroadcast(int size, const ArithmeticParams& params,
     vst1q_f32(output_data + i, result);
   }
 #endif  // USE_NEON
+#if defined(__riscv_vector)
+  i = rvv::PReluScalarBroadcastF32(size, input_data, alpha, output_data);
+#endif  // defined(__riscv_vector)
   for (; i < size; ++i) {
     const float input = input_data[i];
     output_data[i] = input >= 0.f ? input : input * alpha;
@@ -7489,6 +7687,9 @@ inline void PReluElementWise(int flat_size, const ArithmeticParams& params,
     vst1q_f32(output_data + i, result);
   }
 #endif  // USE_NEON
+#if defined(__riscv_vector)
+  i = rvv::PReluElementWiseF32(flat_size, input_data, alpha_data, output_data);
+#endif  // defined(__riscv_vector)
   for (; i < flat_size; ++i) {
     const float input = input_data[i];
     const float alpha = alpha_data[i];
@@ -7549,6 +7750,9 @@ inline int ArgMinVector(const float* input_data, int size) {
   int32_t min_index = 0;
   float min_value = input_data[0];
   int32_t i = 1;
+#if defined(__riscv_vector)
+  return rvv::ArgMinVectorF32Rvv(input_data, size);
+#endif  // defined(__riscv_vector)
 #ifdef USE_NEON
   if (size >= 4) {
     float32x4_t min_value_f32x4 = vld1q_f32(input_data);
@@ -7605,6 +7809,9 @@ inline int ArgMaxVector(const float* input_data, int size) {
   int32_t max_index = 0;
   float max_value = input_data[0];
   int32_t i = 1;
+#if defined(__riscv_vector)
+  return rvv::ArgMaxVectorF32Rvv(input_data, size);
+#endif  // defined(__riscv_vector)
 #ifdef USE_NEON
   if (size >= 4) {
     float32x4_t max_value_f32x4 = vld1q_f32(input_data);
@@ -7661,6 +7868,9 @@ inline int ArgMaxVector(const int8_t* input_data, int size) {
   int32_t max_index = 0;
   int8_t max_value = input_data[0];
   int32_t i = 0;
+#if defined(__riscv_vector)
+  return rvv::ArgMaxVectorInt8Rvv(input_data, size);
+#endif  // defined(__riscv_vector)
 #ifdef USE_NEON
   constexpr int VECTOR_SIZE = 16;
   if (size >= VECTOR_SIZE) {

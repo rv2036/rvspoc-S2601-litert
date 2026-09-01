@@ -30,6 +30,9 @@ limitations under the License.
 #include "tflite/kernels/internal/optimized/depthwiseconv_multithread.h"
 #include "tflite/kernels/internal/optimized/integer_ops/depthwise_conv_hybrid.h"
 #include "tflite/kernels/internal/optimized/neon_check.h"
+#if defined(__riscv_vector)
+#include "tflite/kernels/internal/optimized/rvv/rvv_depthwise.h"
+#endif
 #include "tflite/kernels/internal/portable_tensor_utils.h"
 #include "tflite/kernels/internal/quantization_util.h"
 #include "tflite/kernels/internal/reference/depthwiseconv_float.h"
@@ -75,7 +78,11 @@ struct OpData {
   // Per channel output multiplier and shift.
   std::vector<int32_t> per_channel_output_multiplier;
   std::vector<int> per_channel_output_shift;
-
+#if defined(__riscv_vector) && \
+    TFLITE_RVV_INT8_DEPTHWISE_PREPARED_RIGHT_SHIFT
+  std::vector<uint16_t> per_channel_output_right_shift;
+#endif
+#line 82
   // Hybrid per channel temporary tensors.
   int input_quantized_id = kTensorNotAllocated;
   int scaling_factors_id = kTensorNotAllocated;
@@ -205,6 +212,26 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
         &data->output_activation_min, &data->output_activation_max,
         data->per_channel_output_multiplier.data(),
         data->per_channel_output_shift.data(), channels_out));
+#if defined(__riscv_vector) && \
+    TFLITE_RVV_INT8_DEPTHWISE_PREPARED_RIGHT_SHIFT
+    const bool all_shifts_negative =
+        data_type == kTfLiteInt8 &&
+        std::all_of(data->per_channel_output_shift.begin(),
+                    data->per_channel_output_shift.end(),
+                    [](int shift) { return shift < 0; });
+    if (all_shifts_negative) {
+      data->per_channel_output_right_shift.resize(channels_out);
+      for (int channel = 0; channel < channels_out; ++channel) {
+        const int64_t right_shift =
+            -static_cast<int64_t>(data->per_channel_output_shift[channel]);
+        data->per_channel_output_right_shift[channel] =
+            static_cast<uint16_t>(std::clamp<int64_t>(right_shift, 1, 31));
+      }
+    } else {
+      data->per_channel_output_right_shift.clear();
+    }
+#endif
+#line 211
   }
 
   if (is_hybrid) {
@@ -326,6 +353,45 @@ TfLiteStatus EvalFloat(TfLiteContext* context, TfLiteNode* node,
   op_params.float_activation_max = output_activation_max;
   TF_LITE_ENSURE_STATUS(ComputeDepthMultiplier(context, input, filter,
                                                &op_params.depth_multiplier));
+#if defined(__riscv_vector)
+  // MobileNet and EfficientNet-Lite spend most of their depthwise time in 3x3
+  // and 5x5 depth-multiplier-one layers. Vectorize across the NHWC channel
+  // dimension so the same binary is VLEN agnostic and needs no repacking.
+  const int filter_height = SizeOfDimension(filter, 1);
+  const int filter_width = SizeOfDimension(filter, 2);
+  const bool use_rvv_depthwise =
+      optimized_ops::rvv::GetRuntimeConfig().depthwise_enabled &&
+      kernel_type != kReference && op_params.depth_multiplier == 1 &&
+      (filter_height == 3 || filter_height == 5) &&
+      filter_width == filter_height && params->dilation_height_factor == 1 &&
+      params->dilation_width_factor == 1;
+  if (use_rvv_depthwise) {
+    const int batches = SizeOfDimension(input, 0);
+    const int input_height = SizeOfDimension(input, 1);
+    const int input_width = SizeOfDimension(input, 2);
+    const int channels = SizeOfDimension(input, 3);
+    const int output_height = SizeOfDimension(output, 1);
+    const int output_width = SizeOfDimension(output, 2);
+    const optimized_ops::rvv::Depthwise3x3Params rvv_params{
+        input_height,         input_width,          channels,
+        output_height,        output_width,         params->stride_height,
+        params->stride_width, data->padding.height, data->padding.width,
+        filter_height,        filter_width};
+    const int input_batch_size = input_height * input_width * channels;
+    const int output_batch_size = output_height * output_width * channels;
+    const float* input_data = GetTensorData<float>(input);
+    float* output_data = GetTensorData<float>(output);
+    for (int batch = 0; batch < batches; ++batch) {
+      optimized_ops::rvv::DepthwiseConv3x3F32Threaded(
+          rvv_params, input_data + batch * input_batch_size,
+          GetTensorData<float>(filter),
+          bias ? GetTensorData<float>(bias) : nullptr, output_activation_min,
+          output_activation_max, output_data + batch * output_batch_size,
+          CpuBackendContext::GetFromContext(context));
+    }
+    return kTfLiteOk;
+  }
+#endif
   if (kernel_type == kReference) {
     reference_ops::DepthwiseConv(
         op_params, GetTensorShape(input), GetTensorData<float>(input),
@@ -370,6 +436,46 @@ TfLiteStatus EvalQuantized(TfLiteContext* context, TfLiteNode* node,
   op_params.quantized_activation_max = data->output_activation_max;
   TF_LITE_ENSURE_STATUS(ComputeDepthMultiplier(context, input, filter,
                                                &op_params.depth_multiplier));
+#if defined(__riscv_vector)
+  const int filter_height = SizeOfDimension(filter, 1);
+  const int filter_width = SizeOfDimension(filter, 2);
+  const bool use_rvv_depthwise =
+      optimized_ops::rvv::GetRuntimeConfig().depthwise_enabled &&
+      kernel_type != kReference && op_params.depth_multiplier == 1 &&
+      (filter_height == 3 || filter_height == 5) &&
+      filter_width == filter_height && params->dilation_height_factor == 1 &&
+      params->dilation_width_factor == 1;
+  if (use_rvv_depthwise) {
+    const int batches = SizeOfDimension(input, 0);
+    const int input_height = SizeOfDimension(input, 1);
+    const int input_width = SizeOfDimension(input, 2);
+    const int channels = SizeOfDimension(input, 3);
+    const int output_height = SizeOfDimension(output, 1);
+    const int output_width = SizeOfDimension(output, 2);
+    const optimized_ops::rvv::Depthwise3x3Params rvv_params{
+        input_height,         input_width,          channels,
+        output_height,        output_width,         params->stride_height,
+        params->stride_width, data->padding.height, data->padding.width,
+        filter_height,        filter_width};
+    const int input_batch_size = input_height * input_width * channels;
+    const int output_batch_size = output_height * output_width * channels;
+    const uint8_t* input_data = GetTensorData<uint8_t>(input);
+    uint8_t* output_data = GetTensorData<uint8_t>(output);
+    for (int batch = 0; batch < batches; ++batch) {
+      optimized_ops::rvv::DepthwiseConv3x3UInt8Threaded(
+          rvv_params, input_data + batch * input_batch_size,
+          GetTensorData<uint8_t>(filter),
+          bias ? GetTensorData<int32_t>(bias) : nullptr, op_params.input_offset,
+          op_params.weights_offset, op_params.output_multiplier,
+          op_params.output_shift, op_params.output_offset,
+          op_params.quantized_activation_min,
+          op_params.quantized_activation_max,
+          output_data + batch * output_batch_size,
+          CpuBackendContext::GetFromContext(context));
+    }
+    return kTfLiteOk;
+  }
+#endif
   if (kernel_type == kReference) {
     reference_ops::DepthwiseConv(
         op_params, GetTensorShape(input), GetTensorData<uint8_t>(input),
@@ -424,6 +530,63 @@ TfLiteStatus EvalQuantizedPerChannel(TfLiteContext* context, TfLiteNode* node,
   } else {
     filter_data = GetTensorData<int8>(filter);
   }
+
+#if defined(__riscv_vector)
+  const int filter_height = SizeOfDimension(filter, 1);
+  const int filter_width = SizeOfDimension(filter, 2);
+  const bool use_rvv_depthwise =
+      optimized_ops::rvv::GetRuntimeConfig().depthwise_enabled &&
+      effective_kernel_type != kReference && op_params.depth_multiplier == 1 &&
+#if TFLITE_RVV_INT8_DEPTHWISE_FULL_ACTIVATION_FASTPATH
+      op_params.quantized_activation_min ==
+          std::numeric_limits<int8_t>::min() &&
+      op_params.quantized_activation_max ==
+          std::numeric_limits<int8_t>::max() &&
+#endif
+#if TFLITE_RVV_INT8_DEPTHWISE_PREPARED_RIGHT_SHIFT
+      !data->per_channel_output_right_shift.empty() &&
+#endif
+#if TFLITE_RVV_INT8_DEPTHWISE_FUSED_REQUANT
+      optimized_ops::rvv::GetRuntimeConfig().vector_requant_enabled &&
+#endif
+#line 516
+      (filter_height == 3 || filter_height == 5) &&
+      filter_width == filter_height && params->dilation_height_factor == 1 &&
+      params->dilation_width_factor == 1;
+  if (use_rvv_depthwise) {
+    const int batches = SizeOfDimension(input, 0);
+    const int input_height = SizeOfDimension(input, 1);
+    const int input_width = SizeOfDimension(input, 2);
+    const int channels = SizeOfDimension(input, 3);
+    const int output_height = SizeOfDimension(output, 1);
+    const int output_width = SizeOfDimension(output, 2);
+    const optimized_ops::rvv::Depthwise3x3Params rvv_params{
+        input_height,         input_width,          channels,
+        output_height,        output_width,         params->stride_height,
+        params->stride_width, data->padding.height, data->padding.width,
+        filter_height,        filter_width};
+    const int input_batch_size = input_height * input_width * channels;
+    const int output_batch_size = output_height * output_width * channels;
+    const int8_t* input_data = GetTensorData<int8_t>(input);
+    int8_t* output_data = GetTensorData<int8_t>(output);
+    for (int batch = 0; batch < batches; ++batch) {
+      optimized_ops::rvv::DepthwiseConv3x3Int8Threaded(
+          rvv_params, input_data + batch * input_batch_size, filter_data,
+          bias ? GetTensorData<int32_t>(bias) : nullptr, op_params.input_offset,
+          data->per_channel_output_multiplier.data(),
+          data->per_channel_output_shift.data(), op_params.output_offset,
+          op_params.quantized_activation_min,
+          op_params.quantized_activation_max,
+#if TFLITE_RVV_INT8_DEPTHWISE_PREPARED_RIGHT_SHIFT
+          data->per_channel_output_right_shift.data(),
+#endif
+#line 543
+          output_data + batch * output_batch_size,
+          CpuBackendContext::GetFromContext(context));
+    }
+    return kTfLiteOk;
+  }
+#endif
 
   switch (effective_kernel_type) {
     case kReference: {
