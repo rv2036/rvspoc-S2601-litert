@@ -34,6 +34,7 @@ limitations under the License.
 #include "tflite/core/macros.h"
 #include "tflite/kernels/internal/cppmath.h"
 #include "tflite/kernels/internal/optimized/neon_check.h"
+#include "tflite/kernels/internal/optimized/rvv_ops.h"
 #include "tflite/kernels/internal/types.h"
 
 namespace tflite {
@@ -201,7 +202,14 @@ inline void BiasAndClamp(float clamp_min, float clamp_max, int bias_size,
   // This turned out to severely regress performance: +4ms (i.e. 8%) on
   // MobileNet v2 / 1.0 / 224. So we keep custom NEON code for now.
   TFLITE_DCHECK_EQ((array_size % bias_size), 0);
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  for (int array_offset = 0; array_offset < array_size;
+       array_offset += bias_size) {
+    optimized_ops::rvv::AddFloat(bias_size, array_data + array_offset,
+                                 bias_data, clamp_min, clamp_max,
+                                 array_data + array_offset);
+  }
+#elif defined(USE_NEON)
   float* array_ptr = array_data;
   float* array_end_ptr = array_ptr + array_size;
   const auto clamp_min_vec = vdupq_n_f32(clamp_min);
@@ -247,7 +255,7 @@ inline void BiasAndClamp(float clamp_min, float clamp_max, int bias_size,
                                                   clamp_min, clamp_max);
     }
   }
-#else  // not NEON
+#else  // not RVV or NEON
   for (int array_offset = 0; array_offset < array_size;
        array_offset += bias_size) {
     for (int i = 0; i < bias_size; i++) {
@@ -255,7 +263,7 @@ inline void BiasAndClamp(float clamp_min, float clamp_max, int bias_size,
           array_data[array_offset + i] + bias_data[i], clamp_min, clamp_max);
     }
   }
-#endif
+#endif  // __riscv_vector / USE_NEON
 }
 
 TFLITE_NOINLINE int32_t MultiplyByQuantizedMultiplier(

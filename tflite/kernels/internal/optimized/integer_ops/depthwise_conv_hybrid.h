@@ -94,7 +94,9 @@ static void DoDepthwiseConvHybridGeneral(
                                        FIXED_DEPTH_MULTIPLIER>;           \
   }
 
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  TFMINI_USE_DEPTHWISECONV_KERNEL(true, 0, 1)
+#elif defined(USE_NEON)
   // We go over our list of kernels by decreasing order of preference
   // for the cases where multiple kernels could apply.
 
@@ -130,7 +132,7 @@ static void DoDepthwiseConvHybridGeneral(
   TFMINI_USE_DEPTHWISECONV_KERNEL(true, 0, 1)
   TFMINI_USE_DEPTHWISECONV_KERNEL(true, 0, 2)
   TFMINI_USE_DEPTHWISECONV_KERNEL(true, 0, 3)
-#endif  // USE_NEON
+#endif  // __riscv_vector / USE_NEON
 
   // No matching fast kernel found, use slow fallback.
   if (!row_accum_func) {
@@ -210,7 +212,16 @@ static void DoDepthwiseConvHybridGeneral(
         while (c < output_depth) {
           int target_output_depth = output_depth;
 
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+          for (int n = 0; n < num_output_pixels; ++n) {
+            const int loc = n * output_depth;
+            optimized_ops::rvv::ScaleBiasClampInt32ToFloat(
+                output_depth, acc_buffer + loc, per_channel_scales,
+                input_scale, bias_data, output_activation_min,
+                output_activation_max, output_ptr + loc);
+          }
+          c = output_depth;
+#elif defined(USE_NEON)
           const float32x4_t output_activation_min_vec =
               vdupq_n_f32(output_activation_min);
           const float32x4_t output_activation_max_vec =
@@ -235,7 +246,7 @@ static void DoDepthwiseConvHybridGeneral(
               vst1q_f32(output_ptr + loc, float_acc);
             }
           }
-#endif  // USE_NEON
+#endif  // __riscv_vector / USE_NEON
 
           for (; c < target_output_depth; c++) {
             for (int n = 0; n < num_output_pixels; ++n) {

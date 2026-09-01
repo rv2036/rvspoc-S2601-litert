@@ -36,7 +36,8 @@ inline void ConvPerChannel(
     const int8* filter_data, const RuntimeShape& bias_shape,
     const int32* bias_data, const RuntimeShape& output_shape,
     DstScalar* output_data, const RuntimeShape& im2col_shape,
-    InputScalar* im2col_data, CpuBackendContext* cpu_backend_context) {
+    InputScalar* im2col_data, CpuBackendContext* cpu_backend_context,
+    bool filter_cacheable = false) {
   ruy::profiler::ScopeLabel label("Conv/8bit");
   const int stride_width = params.stride_width;
   const int stride_height = params.stride_height;
@@ -100,6 +101,8 @@ inline void ConvPerChannel(
   lhs_params.cols = filter_cols;
   lhs_params.order = cpu_backend_gemm::Order::kRowMajor;
   lhs_params.zero_point = 0;  // filter is symmetric-quantized
+  lhs_params.cache_policy =
+      cpu_backend_gemm::DefaultCachePolicy(filter_cacheable);
   cpu_backend_gemm::MatrixParams<InputScalar> rhs_params;
   rhs_params.rows = gemm_input_rows;
   rhs_params.cols = gemm_input_cols;

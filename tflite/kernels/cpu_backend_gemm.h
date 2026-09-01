@@ -24,6 +24,10 @@ limitations under the License.
 #include "tflite/kernels/cpu_backend_gemm_params.h"
 #include "tflite/kernels/cpu_backend_gemm_ruy.h"
 
+#if defined(__riscv_vector)
+#include "tflite/kernels/cpu_backend_gemm_rvv.h"
+#endif
+
 #ifndef TFLITE_WITH_RUY
 #include "tflite/kernels/cpu_backend_gemm_eigen.h"
 #include "tflite/kernels/cpu_backend_gemm_gemmlowp.h"
@@ -130,6 +134,12 @@ void Gemm(const MatrixParams<LhsScalar>& lhs_params, const LhsScalar* lhs_data,
     TFLITE_DCHECK(false);
     return;
   }
+#if defined(__riscv_vector)
+  if (detail::TryRvvGemm(lhs_params, lhs_data, rhs_params, rhs_data, dst_params,
+                         dst_data, params, context)) {
+    return;
+  }
+#endif
   // In some cases we want to unconditionally use ruy as the backend, overriding
   // the `tflite_with_ruy` setting and the platform default.
   bool must_use_ruy = false;

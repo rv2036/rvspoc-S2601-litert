@@ -21,6 +21,7 @@ limitations under the License.
 #include "tflite/kernels/cpu_backend_threadpool.h"
 #include "tflite/kernels/internal/common.h"
 #include "tflite/kernels/internal/optimized/optimized_ops.h"
+#include "tflite/kernels/internal/optimized/rvv_ops.h"
 
 namespace tflite {
 namespace optimized_integer_ops {
@@ -56,7 +57,27 @@ inline void MeanImpl(const tflite::MeanParams& op_params,
 #endif  // USE_NEON
   for (int out_b = 0; out_b < output_batch; ++out_b) {
     int out_d = start_depth;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+    constexpr int kDepthTranche = 256;
+    int32_t sums[kDepthTranche];
+    const int input_depth = input_shape.Dims(3);
+    const int rows = input_height * input_width;
+    while (out_d < end_depth) {
+      const int tranche = std::min(kDepthTranche, end_depth - out_d);
+      const int8_t* input_ptr =
+          input_data + Offset(input_shape, out_b, 0, 0, out_d);
+      optimized_ops::rvv::SumInt8Rows(tranche, input_ptr, rows, input_depth,
+                                      sums);
+      for (int i = 0; i < tranche; ++i) {
+        int32_t value =
+            MultiplyByQuantizedMultiplier(sums[i], multiplier, shift) + bias;
+        value = std::min(std::max(value, kMinValue), kMaxValue);
+        output_data[Offset(output_shape, out_b, 0, 0, out_d + i)] =
+            static_cast<int8_t>(value);
+      }
+      out_d += tranche;
+    }
+#elif defined(USE_NEON)
 
     for (; out_d <= end_depth - 16; out_d += 16) {
       int32x4x4_t temp_sum;
@@ -123,7 +144,7 @@ inline void MeanImpl(const tflite::MeanParams& op_params,
           output_data + Offset(output_shape, out_b, 0, 0, out_d);
       vst1q_s8(output_data_ptr, combined_output);
     }
-#endif  // USE_NEON
+#endif  // __riscv_vector / USE_NEON
 
     for (; out_d < end_depth; ++out_d) {
       int acc = 0;

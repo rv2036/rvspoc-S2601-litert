@@ -21,6 +21,9 @@ limitations under the License.
 #include "ruy/profiler/instrumentation.h"  // from @ruy
 #include "tflite/kernels/internal/optimized/cpu_check.h"
 #include "tflite/kernels/internal/optimized/depthwiseconv_uint8_3x3_filter.h"
+#if defined(__riscv_vector)
+#include "tflite/kernels/internal/optimized/rvv_ops.h"
+#endif
 #include "tflite/kernels/internal/reference/depthwiseconv_uint8.h"
 #include "tflite/kernels/internal/types.h"
 
@@ -1624,11 +1627,89 @@ inline void QuantizedDepthwiseConvAccumRowGeneric(
   }
 }
 
+#if defined(__riscv_vector)
+inline void QuantizedDepthwiseConvAccumRowRvvDepthMultiplierOne(
+    int stride, int dilation_factor, int input_depth, int input_width,
+    const uint8_t* input_data, int16_t input_offset, int pad_width,
+    int depth_multiplier, int filter_width, const uint8_t* filter_data,
+    int16_t filter_offset, int out_x_buffer_start, int out_x_buffer_end,
+    int output_depth, int32_t* acc_buffer) {
+  TFLITE_DCHECK_EQ(depth_multiplier, 1);
+  TFLITE_DCHECK_EQ(output_depth, input_depth);
+  const uint8_t* filter_base_ptr = filter_data;
+  for (int filter_x = 0; filter_x < filter_width; ++filter_x) {
+    const int out_x_loop_start = std::max(
+        out_x_buffer_start,
+        (pad_width - dilation_factor * filter_x + stride - 1) / stride);
+    const int out_x_loop_end = std::min(
+        out_x_buffer_end,
+        (pad_width + input_width - dilation_factor * filter_x + stride - 1) /
+            stride);
+    int32_t* accumulator =
+        acc_buffer + (out_x_loop_start - out_x_buffer_start) * output_depth;
+    const int input_x = out_x_loop_start * stride - pad_width +
+                        dilation_factor * filter_x;
+    const uint8_t* input = input_data + input_x * input_depth;
+    for (int out_x = out_x_loop_start; out_x < out_x_loop_end; ++out_x) {
+      optimized_ops::rvv::MulAddUint8WithOffsets(
+          output_depth, input, input_offset, filter_base_ptr, filter_offset,
+          accumulator);
+      input += stride * input_depth;
+      accumulator += output_depth;
+    }
+    filter_base_ptr += output_depth;
+  }
+}
+
+inline void QuantizedDepthwiseConvAccumRowRvvDepthMultiplier(
+    int stride, int dilation_factor, int input_depth, int input_width,
+    const uint8_t* input_data, int16_t input_offset, int pad_width,
+    int depth_multiplier, int filter_width, const uint8_t* filter_data,
+    int16_t filter_offset, int out_x_buffer_start, int out_x_buffer_end,
+    int output_depth, int32_t* acc_buffer) {
+  TFLITE_DCHECK_GT(depth_multiplier, 1);
+  TFLITE_DCHECK_EQ(output_depth, input_depth * depth_multiplier);
+  const uint8_t* filter_base_ptr = filter_data;
+  for (int filter_x = 0; filter_x < filter_width; ++filter_x) {
+    const int out_x_loop_start = std::max(
+        out_x_buffer_start,
+        (pad_width - dilation_factor * filter_x + stride - 1) / stride);
+    const int out_x_loop_end = std::min(
+        out_x_buffer_end,
+        (pad_width + input_width - dilation_factor * filter_x + stride - 1) /
+            stride);
+    int32_t* accumulator =
+        acc_buffer + (out_x_loop_start - out_x_buffer_start) * output_depth;
+    const int input_x = out_x_loop_start * stride - pad_width +
+                        dilation_factor * filter_x;
+    const uint8_t* input = input_data + input_x * input_depth;
+    for (int out_x = out_x_loop_start; out_x < out_x_loop_end; ++out_x) {
+      const uint8_t* filter = filter_base_ptr;
+      for (int channel = 0; channel < input_depth; ++channel) {
+        optimized_ops::rvv::MulAddUint8BroadcastWithOffsets(
+            depth_multiplier, input[channel], input_offset, filter,
+            filter_offset, accumulator);
+        filter += depth_multiplier;
+        accumulator += depth_multiplier;
+      }
+      input += stride * input_depth;
+    }
+    filter_base_ptr += output_depth;
+  }
+}
+#endif
+
 // Initializes the accumulator buffer with bias values.
 inline void DepthwiseConvInitAccBuffer(int num_output_pixels, int output_depth,
                                        const int32_t* bias_data,
                                        int32_t* acc_buffer) {
   int i = 0;
+#if defined(__riscv_vector)
+  for (; i < num_output_pixels; ++i) {
+    optimized_ops::rvv::CopyInt32(output_depth, bias_data,
+                                   acc_buffer + i * output_depth);
+  }
+#endif
 #ifdef USE_NEON
   if (output_depth == 1) {
     const int32x4_t b = vdupq_n_s32(bias_data[0]);
@@ -1809,6 +1890,15 @@ inline void DepthwiseConvGeneral(
 
   // No matching fast kernel found, use slow fallback.
   if (!row_accum_func) {
+#if defined(__riscv_vector)
+    if (depth_multiplier == 1) {
+      row_accum_func = QuantizedDepthwiseConvAccumRowRvvDepthMultiplierOne;
+    } else {
+      row_accum_func = QuantizedDepthwiseConvAccumRowRvvDepthMultiplier;
+    }
+#endif
+  }
+  if (!row_accum_func) {
     row_accum_func = QuantizedDepthwiseConvAccumRowGeneric;
   }
 
@@ -1885,6 +1975,14 @@ inline void DepthwiseConvGeneral(
         ruy::profiler::ScopeLabel label("downquantize+store");
         const int num_output_values = output_depth * num_output_pixels;
         int i = 0;
+#if defined(__riscv_vector)
+        optimized_ops::rvv::RequantizeInt32ToUint8(
+            num_output_values, acc_buffer, output_multiplier, output_shift,
+            output_offset, output_activation_min, output_activation_max,
+            output_ptr);
+        output_ptr += num_output_values;
+        i = num_output_values;
+#endif
 #ifdef USE_NEON
         using gemmlowp::RoundingDivideByPOT;
         const int32x4_t output_offset_vec = vdupq_n_s32(output_offset);

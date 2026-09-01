@@ -20,6 +20,7 @@ limitations under the License.
 #include <sys/types.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -55,6 +56,7 @@ limitations under the License.
 #include "tflite/kernels/internal/optimized/im2col_utils.h"
 #include "tflite/kernels/internal/optimized/neon_check.h"
 #include "tflite/kernels/internal/optimized/optimized_ops_utils.h"
+#include "tflite/kernels/internal/optimized/rvv_ops.h"
 #include "tflite/kernels/internal/quantization_util.h"
 #include "tflite/kernels/internal/reference/reference_ops.h"
 #include "tflite/kernels/internal/strided_slice_logic.h"
@@ -445,7 +447,57 @@ inline void ShuffledFullyConnectedWorkerImpl(
     const int8_t* shuffled_weights_data, int batches, int output_depth,
     int output_stride, int accum_depth, const int32_t* bias_data,
     int32_t output_multiplier, int output_shift, int16_t* output_data) {
-#if defined USE_NEON
+#if defined(__riscv_vector)
+  const int8_t* weights = shuffled_weights_data;
+  const int8_t* input =
+      reinterpret_cast<const int8_t*>(shuffled_input_workspace_data);
+  if (batches == 1) {
+    for (int c = 0; c < output_depth; c += 4) {
+      int32_t accumulator[4] = {};
+      for (int d = 0; d < accum_depth; d += 16) {
+        for (int row = 0; row < 4; ++row) {
+          accumulator[row] +=
+              rvv::DotProductInt8(16, weights + row * 16, input + d);
+        }
+        weights += 64;
+      }
+      for (int row = 0; row < 4; ++row) {
+        int32_t value = MultiplyByQuantizedMultiplier(
+            accumulator[row] + bias_data[c + row], output_multiplier,
+            output_shift);
+        value = std::min(32767, std::max(-32768, value));
+        output_data[c + row] = static_cast<int16_t>(value);
+      }
+    }
+  } else if (batches == 4) {
+    for (int c = 0; c < output_depth; c += 4) {
+      const int8_t* input_block = input;
+      int32_t accumulator[4][4] = {};
+      for (int d = 0; d < accum_depth; d += 16) {
+        for (int row = 0; row < 4; ++row) {
+          for (int batch = 0; batch < 4; ++batch) {
+            accumulator[row][batch] += rvv::DotProductInt8(
+                16, weights + row * 16, input_block + batch * 16);
+          }
+        }
+        input_block += 64;
+        weights += 64;
+      }
+      for (int row = 0; row < 4; ++row) {
+        for (int batch = 0; batch < 4; ++batch) {
+          int32_t value = MultiplyByQuantizedMultiplier(
+              accumulator[row][batch] + bias_data[c + row],
+              output_multiplier, output_shift);
+          value = std::min(32767, std::max(-32768, value));
+          output_data[batch * output_stride + c + row] =
+              static_cast<int16_t>(value);
+        }
+      }
+    }
+  } else {
+    TFLITE_DCHECK(false);
+  }
+#elif defined USE_NEON
   const int8_t* shuffled_weights_ptr = shuffled_weights_data;
   if (batches == 1) {
     const int right_shift = output_shift > 0 ? 0 : -output_shift;
@@ -793,7 +845,10 @@ inline void ShuffledFullyConnected(
 
   // Shuffling and xoring of input activations into the workspace buffer
   if (batches == 1) {
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+    rvv::XorUint8(accum_depth, input_data, 0x80,
+                  shuffled_input_workspace_data);
+#elif defined(USE_NEON)
     const uint8x16_t signbit = vdupq_n_u8(0x80);
     for (int i = 0; i < accum_depth; i += 16) {
       uint8x16_t val = vld1q_u8(input_data + i);
@@ -808,7 +863,15 @@ inline void ShuffledFullyConnected(
   } else if (batches == 4) {
     uint8_t* shuffled_input_workspace_ptr = shuffled_input_workspace_data;
     int c = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+    for (c = 0; c < accum_depth; c += 16) {
+      for (int batch = 0; batch < 4; ++batch) {
+        rvv::XorUint8(16, input_data + batch * accum_depth + c, 0x80,
+                      shuffled_input_workspace_ptr);
+        shuffled_input_workspace_ptr += 16;
+      }
+    }
+#elif defined(USE_NEON)
     const uint8x16_t signbit = vdupq_n_u8(0x80);
     for (c = 0; c < accum_depth; c += 16) {
       const uint8_t* src_data_ptr = input_data + c;
@@ -919,7 +982,8 @@ inline void Conv(const ConvParams& params, const RuntimeShape& input_shape,
                  const float* filter_data, const RuntimeShape& bias_shape,
                  const float* bias_data, const RuntimeShape& output_shape,
                  float* output_data, const RuntimeShape& im2col_shape,
-                 float* im2col_data, CpuBackendContext* cpu_backend_context) {
+                 float* im2col_data, CpuBackendContext* cpu_backend_context,
+                 bool filter_cacheable = false) {
   const int stride_width = params.stride_width;
   const int stride_height = params.stride_height;
   const int dilation_width_factor = params.dilation_width_factor;
@@ -991,6 +1055,8 @@ inline void Conv(const ConvParams& params, const RuntimeShape& input_shape,
   lhs_params.order = cpu_backend_gemm::Order::kRowMajor;
   lhs_params.rows = n;
   lhs_params.cols = k;
+  lhs_params.cache_policy =
+      cpu_backend_gemm::DefaultCachePolicy(filter_cacheable);
   cpu_backend_gemm::MatrixParams<float> rhs_params;
   rhs_params.order = cpu_backend_gemm::Order::kColMajor;
   rhs_params.rows = k;
@@ -1217,7 +1283,8 @@ inline void Conv(const ConvParams& params, const RuntimeShape& input_shape,
                  const uint8_t* filter_data, const RuntimeShape& bias_shape,
                  const int32_t* bias_data, const RuntimeShape& output_shape,
                  uint8_t* output_data, const RuntimeShape& im2col_shape,
-                 uint8_t* im2col_data, CpuBackendContext* cpu_backend_context) {
+                 uint8_t* im2col_data, CpuBackendContext* cpu_backend_context,
+                 bool filter_cacheable = false) {
   ruy::profiler::ScopeLabel label("Conv/8bit");
 
   const int stride_width = params.stride_width;
@@ -1295,6 +1362,8 @@ inline void Conv(const ConvParams& params, const RuntimeShape& input_shape,
   lhs_params.cols = filter_cols;
   lhs_params.order = cpu_backend_gemm::Order::kRowMajor;
   lhs_params.zero_point = -filter_offset;
+  lhs_params.cache_policy =
+      cpu_backend_gemm::DefaultCachePolicy(filter_cacheable);
   cpu_backend_gemm::MatrixParams<uint8_t> rhs_params;
   rhs_params.rows = gemm_input_rows;
   rhs_params.cols = gemm_input_cols;
@@ -1478,7 +1547,11 @@ inline void AddElementwise(int size, const ArithmeticParams& params,
                            float* output_data) {
   int i = 0;
 
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::AddFloat(size, input1_data, input2_data, params.float_activation_min,
+                params.float_activation_max, output_data);
+  return;
+#elif defined(USE_NEON)
   const auto activation_min = vdupq_n_f32(params.float_activation_min);
   const auto activation_max = vdupq_n_f32(params.float_activation_max);
   for (; i <= size - 16; i += 16) {
@@ -1515,7 +1588,7 @@ inline void AddElementwise(int size, const ArithmeticParams& params,
     x = vminq_f32(activation_max, x);
     vst1q_f32(output_data + i, x);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
 
   for (; i < size; i++) {
     auto x = input1_data[i] + input2_data[i];
@@ -1545,7 +1618,16 @@ inline void AddElementwise(int size, const ArithmeticParams& params,
   TFLITE_DCHECK_GT(params.input2_offset, -256);
   TFLITE_DCHECK_LT(params.input1_offset, 256);
   TFLITE_DCHECK_LT(params.input2_offset, 256);
-#ifdef USE_NEON
+#if defined(__riscv_vector) && !TFLITE_SINGLE_ROUNDING
+  rvv::AddUint8(size, input1_data, input2_data, params.input1_offset,
+                params.input2_offset, params.left_shift,
+                params.input1_multiplier, params.input1_shift,
+                params.input2_multiplier, params.input2_shift,
+                params.output_multiplier, params.output_shift,
+                params.output_offset, params.quantized_activation_min,
+                params.quantized_activation_max, output_data);
+  return;
+#elif defined(USE_NEON)
   const uint8x8_t output_activation_min_vector =
       vdup_n_u8(params.quantized_activation_min);
   const uint8x8_t output_activation_max_vector =
@@ -1641,7 +1723,16 @@ inline void AddScalarBroadcast(int size, const ArithmeticParams& params,
 
   int i = 0;
 
-#ifdef USE_NEON
+#if defined(__riscv_vector) && !TFLITE_SINGLE_ROUNDING
+  rvv::AddScalarUint8(
+      size, input1_data, input2_data, params.input1_offset,
+      params.input2_offset, params.left_shift, params.input1_multiplier,
+      params.input1_shift, params.input2_multiplier, params.input2_shift,
+      params.output_multiplier, params.output_shift, params.output_offset,
+      params.quantized_activation_min, params.quantized_activation_max,
+      output_data);
+  return;
+#elif defined(USE_NEON)
   const int32x4_t left_shift_dup = vdupq_n_s32(params.left_shift);
   const uint8x8_t output_activation_min_vector =
       vdup_n_u8(params.quantized_activation_min);
@@ -1735,7 +1826,12 @@ inline void AddScalarBroadcast(int size, const ArithmeticParams& params,
                                float broadcast_value, const float* input2_data,
                                float* output_data) {
   int i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::AddScalarFloat(size, broadcast_value, input2_data,
+                      params.float_activation_min,
+                      params.float_activation_max, output_data);
+  return;
+#elif defined(USE_NEON)
   const float32x4_t output_activation_min_vector =
       vdupq_n_f32(params.float_activation_min);
   const float32x4_t output_activation_max_vector =
@@ -1752,7 +1848,7 @@ inline void AddScalarBroadcast(int size, const ArithmeticParams& params,
                   vminq_f32(output_activation_max_vector, output));
     vst1q_f32(output_data + i, clamped);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
 
   for (; i < size; ++i) {
     auto x = broadcast_value + input2_data[i];
@@ -1900,7 +1996,11 @@ inline void MulElementwise(int size, const ArithmeticParams& params,
   const float output_activation_max = params.float_activation_max;
 
   int i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::MulFloat(size, input1_data, input2_data, output_activation_min,
+                output_activation_max, output_data);
+  return;
+#elif defined(USE_NEON)
   const auto activation_min = vdupq_n_f32(output_activation_min);
   const auto activation_max = vdupq_n_f32(output_activation_max);
   for (; i <= size - 16; i += 16) {
@@ -1941,7 +2041,7 @@ inline void MulElementwise(int size, const ArithmeticParams& params,
 
     vst1q_f32(output_data + i, x);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
 
   for (; i < size; i++) {
     auto x = input1_data[i] * input2_data[i];
@@ -1959,7 +2059,10 @@ inline void MulElementwise(int32_t n, const ArithmeticParams& params,
 
   int32_t i = 0;
 
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::MulInt32(n, lhs, rhs, activation_min_val, activation_max_val, out);
+  return;
+#elif defined(USE_NEON)
   const int32x4_t activation_min = vdupq_n_s32(activation_min_val);
   const int32x4_t activation_max = vdupq_n_s32(activation_max_val);
 
@@ -2121,7 +2224,14 @@ inline void MulElementwise(int size, const ArithmeticParams& params,
   TFLITE_DCHECK_LT(params.input2_offset, 256);
   TFLITE_DCHECK_GT(params.output_offset, -256);
   TFLITE_DCHECK_LT(params.output_offset, 256);
-#ifdef USE_NEON
+#if defined(__riscv_vector) && !TFLITE_SINGLE_ROUNDING
+  rvv::MulUint8(size, input1_data, input2_data, params.input1_offset,
+                params.input2_offset, params.output_multiplier,
+                params.output_shift, params.output_offset,
+                params.quantized_activation_min,
+                params.quantized_activation_max, output_data);
+  return;
+#elif defined(USE_NEON)
   const auto input1_offset_vector = vdupq_n_s16(params.input1_offset);
   const auto input2_offset_vector = vdupq_n_s16(params.input2_offset);
   const auto output_offset_vector = vdupq_n_s16(params.output_offset);
@@ -2168,7 +2278,7 @@ inline void MulElementwise(int size, const ArithmeticParams& params,
                 vmin_u8(output_activation_max_vector, vqmovun_s16(p)));
     vst1_u8(output_data + i, clamped);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
 
   for (; i < size; ++i) {
     const int32_t input1_val = params.input1_offset + input1_data[i];
@@ -2199,7 +2309,14 @@ inline void MulSimpleBroadcast(int size, const ArithmeticParams& params,
   TFLITE_DCHECK_LT(params.input2_offset, 256);
   TFLITE_DCHECK_GT(params.output_offset, -256);
   TFLITE_DCHECK_LT(params.output_offset, 256);
-#ifdef USE_NEON
+#if defined(__riscv_vector) && !TFLITE_SINGLE_ROUNDING
+  rvv::MulScalarUint8(size, broadcast_value, input2_data,
+                      params.input1_offset, params.input2_offset,
+                      params.output_multiplier, params.output_shift,
+                      params.output_offset, params.quantized_activation_min,
+                      params.quantized_activation_max, output_data);
+  return;
+#elif defined(USE_NEON)
   const auto input2_offset_vector = vdupq_n_s16(params.input2_offset);
   const auto output_offset_vector = vdupq_n_s16(params.output_offset);
   const auto output_activation_min_vector =
@@ -2262,7 +2379,12 @@ inline void MulSimpleBroadcast(int size, const ArithmeticParams& params,
                                const float broadcast_value,
                                const float* input2_data, float* output_data) {
   int i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::MulScalarFloat(size, broadcast_value, input2_data,
+                      params.float_activation_min,
+                      params.float_activation_max, output_data);
+  return;
+#elif defined(USE_NEON)
   const float32x4_t output_activation_min_vector =
       vdupq_n_f32(params.float_activation_min);
   const float32x4_t output_activation_max_vector =
@@ -2279,7 +2401,7 @@ inline void MulSimpleBroadcast(int size, const ArithmeticParams& params,
                   vminq_f32(output_activation_max_vector, output));
     vst1q_f32(output_data + i, clamped);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
 
   for (; i < size; ++i) {
     float x = broadcast_value * input2_data[i];
@@ -3096,7 +3218,12 @@ inline bool AveragePool(const PoolParams& params,
             for (int fx = filter_x_start; fx < filter_x_end; fx++) {
               const uint8_t* input_channel_ptr = input_row_ptr;
               int channel = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+              rvv::AccumulateUint8ToUint32(tranche_depth, input_channel_ptr,
+                                           acc);
+              input_channel_ptr += tranche_depth;
+              channel = tranche_depth;
+#elif defined(USE_NEON)
               for (; channel <= tranche_depth - 16; channel += 16) {
                 uint16x4_t acc_reg[4];
                 uint8x16_t input_reg = vld1q_u8(input_channel_ptr);
@@ -3123,7 +3250,7 @@ inline bool AveragePool(const PoolParams& params,
                       vaddw_u16(vld1q_u32(acc + channel + 4 * i), acc_reg[i]));
                 }
               }
-#endif
+#endif  // __riscv_vector / USE_NEON
               for (; channel < tranche_depth; ++channel) {
                 acc[channel] += *input_channel_ptr++;
               }
@@ -3285,7 +3412,11 @@ inline void MaxPool(const PoolParams& params, const RuntimeShape& input_shape,
             for (int fx = filter_x_start; fx < filter_x_end; fx++) {
               const uint8_t* input_channel_ptr = input_row_ptr;
               int channel = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+              rvv::MaximumUint8InPlace(tranche_depth, input_channel_ptr, acc);
+              input_channel_ptr += tranche_depth;
+              channel = tranche_depth;
+#elif defined(USE_NEON)
               for (; channel <= tranche_depth - 16; channel += 16) {
                 uint8x16_t acc_reg = vld1q_u8(acc + channel);
                 uint8x16_t input_reg = vld1q_u8(input_channel_ptr);
@@ -3301,7 +3432,7 @@ inline void MaxPool(const PoolParams& params, const RuntimeShape& input_shape,
                 acc_reg = vmax_u8(acc_reg, input_reg);
                 vst1_u8(acc + channel, acc_reg);
               }
-#endif
+#endif  // __riscv_vector / USE_NEON
               for (; channel < tranche_depth; ++channel) {
                 acc[channel] = std::max(acc[channel], *input_channel_ptr++);
               }
@@ -3311,7 +3442,12 @@ inline void MaxPool(const PoolParams& params, const RuntimeShape& input_shape,
           uint8_t* output_ptr = output_data + Offset(output_shape, batch, out_y,
                                                      out_x, depth_base);
           int channel = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+          rvv::ClampUint8(tranche_depth, acc,
+                          params.quantized_activation_min,
+                          params.quantized_activation_max, output_ptr);
+          channel = tranche_depth;
+#elif defined(USE_NEON)
           for (; channel <= tranche_depth - 16; channel += 16) {
             uint8x16_t a = vld1q_u8(acc + channel);
             a = vminq_u8(a, vdupq_n_u8(params.quantized_activation_max));
@@ -3324,7 +3460,7 @@ inline void MaxPool(const PoolParams& params, const RuntimeShape& input_shape,
             a = vmax_u8(a, vdup_n_u8(params.quantized_activation_min));
             vst1_u8(output_ptr + channel, a);
           }
-#endif
+#endif  // __riscv_vector / USE_NEON
           for (; channel < tranche_depth; ++channel) {
             uint8_t a = acc[channel];
             a = std::max<uint8_t>(a, params.quantized_activation_min);
@@ -3657,6 +3793,9 @@ inline void PopulateSoftmaxUInt8LookupTable(SoftmaxParams* data,
 }
 
 inline int FindMaxValue(int size, const uint8_t* input_data, uint8_t offset) {
+#if defined(__riscv_vector)
+  return rvv::MaxXorUint8(size, input_data, offset);
+#else
   int32_t max_val = std::numeric_limits<uint8_t>::min();
   int j = 0;
 #ifdef TFLITE_SOFTMAX_USE_UINT16_LUT
@@ -3674,6 +3813,7 @@ inline int FindMaxValue(int size, const uint8_t* input_data, uint8_t offset) {
     max_val = std::max(max_val, static_cast<int32_t>(input_data[j] ^ offset));
   }
   return max_val;
+#endif
 }
 
 #ifdef USE_NEON
@@ -5131,6 +5271,11 @@ inline void Quantize(int32_t multiplier, int32_t shift, int32_t total_size,
   ruy::profiler::ScopeLabel label("Quantize/uint8_t");
   int i = 0;
 
+#if defined(__riscv_vector) && !TFLITE_SINGLE_ROUNDING
+  rvv::RequantizeInt32ToUint8(total_size, scratch, multiplier, shift,
+                              output_zp, output_min, output_max, output);
+  i = total_size;
+#endif
 #ifdef USE_NEON
   const int32x4_t output_zp_dup = vdupq_n_s32(output_zp);
   const int32x4_t max_val_dup = vdupq_n_s32(output_max);
@@ -5397,6 +5542,12 @@ inline void Quantize(const int32_t* multiplier, const int32_t* shift,
 
   int c = 0;
 
+#if defined(__riscv_vector)
+  rvv::RequantizePerChannelContiguousInt32ToInt8(
+      channel_size, rows, scratch, multiplier, shift, output_zp, output_min,
+      output_max, output);
+  c = channel_size;
+#endif
 #ifdef USE_NEON
   using gemmlowp::RoundingDivideByPOT;
   for (; c <= channel_size - 8; c += 8) {
@@ -5488,6 +5639,13 @@ inline void Quantize(const int32_t* multiplier, const int32_t* shift,
 
   int c = 0;
 
+#if defined(__riscv_vector)
+  for (; c < channel_size; ++c) {
+    rvv::RequantizePerChannelInt32ToInt16(
+        rows, channel_size, scratch + c, multiplier[c], shift[c], output_zp,
+        output_min, output_max, output + c);
+  }
+#endif
 #ifdef USE_NEON
   using gemmlowp::RoundingDivideByPOT;
   for (; c <= channel_size - 8; c += 8) {
@@ -5737,6 +5895,14 @@ inline void Requantize<int8_t, uint8_t>(const int8_t* input_data, int32_t size,
   static constexpr int32_t kMinOutput = std::numeric_limits<uint8_t>::min();
   static constexpr int32_t kMaxOutput = std::numeric_limits<uint8_t>::max();
 
+#if defined(__riscv_vector)
+  rvv::RequantizeInt8(size, input_data, effective_scale_multiplier,
+                      effective_scale_shift, input_zeropoint,
+                      output_zeropoint, kMinOutput, kMaxOutput,
+                      reinterpret_cast<int8_t*>(output_data));
+  return;
+#endif
+
   int i = 0;
 #ifdef USE_NEON
   // Constants.
@@ -5824,6 +5990,14 @@ inline void Requantize<uint8_t, int8_t>(const uint8_t* input_data, int32_t size,
   static constexpr int32_t kMinOutput = std::numeric_limits<int8_t>::min();
   static constexpr int32_t kMaxOutput = std::numeric_limits<int8_t>::max();
 
+#if defined(__riscv_vector)
+  rvv::RequantizeUint8(size, input_data, effective_scale_multiplier,
+                       effective_scale_shift, input_zeropoint,
+                       output_zeropoint, kMinOutput, kMaxOutput,
+                       reinterpret_cast<uint8_t*>(output_data));
+  return;
+#endif
+
   int i = 0;
 #ifdef USE_NEON
   // Constants.
@@ -5902,6 +6076,13 @@ inline void Requantize<int8_t, int8_t>(const int8_t* input_data, int32_t size,
   static constexpr int32_t kMinOutput = std::numeric_limits<int8_t>::min();
   static constexpr int32_t kMaxOutput = std::numeric_limits<int8_t>::max();
 
+#if defined(__riscv_vector)
+  rvv::RequantizeInt8(size, input_data, effective_scale_multiplier,
+                      effective_scale_shift, input_zeropoint,
+                      output_zeropoint, kMinOutput, kMaxOutput, output_data);
+  return;
+#endif
+
   int i = 0;
 #ifdef USE_NEON
   // Constants.
@@ -5978,6 +6159,13 @@ inline void Requantize<uint8_t, uint8_t>(
 
   static constexpr int32_t kMinOutput = std::numeric_limits<uint8_t>::min();
   static constexpr int32_t kMaxOutput = std::numeric_limits<uint8_t>::max();
+
+#if defined(__riscv_vector)
+  rvv::RequantizeUint8(size, input_data, effective_scale_multiplier,
+                       effective_scale_shift, input_zeropoint,
+                       output_zeropoint, kMinOutput, kMaxOutput, output_data);
+  return;
+#endif
 
   int i = 0;
 #ifdef USE_NEON
@@ -6059,7 +6247,10 @@ inline void HardSwish(const RuntimeShape& input_shape, const float* input_data,
   ruy::profiler::ScopeLabel label("HardSwish/Float");
   auto size = MatchingFlatSize(input_shape, output_shape);
   int i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::HardSwishFloat(size, input_data, output_data);
+  return;
+#elif defined(USE_NEON)
   const float32x4_t zero = vdupq_n_f32(0.0f);
   const float32x4_t three = vdupq_n_f32(3.0f);
   const float32x4_t six = vdupq_n_f32(6.0f);
@@ -6106,7 +6297,7 @@ inline void HardSwish(const RuntimeShape& input_shape, const float* input_data,
     const float32x4_t product = vmulq_f32(in_scaled, in_reluish);
     vst1q_f32(output_data + i, product);
   }
-#endif
+#endif  // __riscv_vector / USE_NEON
   for (; i < size; i++) {
     const float in = input_data[i];
     output_data[i] =
@@ -6139,6 +6330,30 @@ inline void HardSwish(const HardSwishParams& params,
   const int flat_size = MatchingFlatSize(input_shape, output_shape);
 
   int i = 0;
+#if defined(__riscv_vector)
+  // Quantized inputs have only 256 possible bit patterns. For sufficiently
+  // large tensors, amortize an exact reference-generated table and use RVV
+  // indexed loads for the hot loop. Small tensors retain the scalar path to
+  // avoid table setup overhead.
+  if (flat_size >= 16384) {
+    static constexpr std::array<uint8_t, 256> kInputTable = [] {
+      std::array<uint8_t, 256> values{};
+      for (int value = 0; value < 256; ++value) {
+        values[value] = static_cast<uint8_t>(value);
+      }
+      return values;
+    }();
+    std::array<uint8_t, 256> output_table;
+    const RuntimeShape table_shape{256};
+    reference_ops::HardSwish(
+        params, table_shape, reinterpret_cast<const T*>(kInputTable.data()),
+        table_shape, reinterpret_cast<T*>(output_table.data()));
+    rvv::LookupTableUint8(
+        flat_size, reinterpret_cast<const uint8_t*>(input_data),
+        output_table.data(), reinterpret_cast<uint8_t*>(output_data));
+    return;
+  }
+#endif
   // This code heavily uses NEON saturating left shifts (vqshl*) with shift
   // amounts that can be zero, in which case we rely on the correct behavior
   // of a left shift by zero returning just its first operand unmodified.
@@ -6377,7 +6592,11 @@ inline void Dequantize(const tflite::DequantizationParams& op_params,
   const int flat_size = MatchingFlatSize(input_shape, output_shape);
 
   int i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::DequantizeUint8(flat_size, input_data, zero_point,
+                       static_cast<float>(scale), output_data);
+  return;
+#elif defined(USE_NEON)
   const float32x4_t scale_dup = vdupq_n_f32(static_cast<float>(scale));
   const float32x4_t zero_times_scale_dup =
       vdupq_n_f32(static_cast<float>(-zero_point * scale));
@@ -6399,7 +6618,7 @@ inline void Dequantize(const tflite::DequantizationParams& op_params,
     vst1q_f32(output_data + i, result_low);
     vst1q_f32(output_data + i + 4, result_high);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
   for (; i < flat_size; ++i) {
     const int32_t val = input_data[i];
     const float result = static_cast<float>(scale * (val - zero_point));
@@ -6417,7 +6636,11 @@ inline void Dequantize(const tflite::DequantizationParams& op_params,
   const int flat_size = MatchingFlatSize(input_shape, output_shape);
 
   int i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::DequantizeInt8(flat_size, input_data, zero_point,
+                      static_cast<float>(scale), output_data);
+  return;
+#elif defined(USE_NEON)
   const float32x4_t scale_dup = vdupq_n_f32(static_cast<float>(scale));
   const float32x4_t zero_times_scale_dup =
       vdupq_n_f32(static_cast<float>(-zero_point * scale));
@@ -6438,7 +6661,7 @@ inline void Dequantize(const tflite::DequantizationParams& op_params,
     vst1q_f32(output_data + i, result_low);
     vst1q_f32(output_data + i + 4, result_high);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
   for (; i < flat_size; ++i) {
     const int32_t val = input_data[i];
     const float result = static_cast<float>(scale * (val - zero_point));
@@ -6456,7 +6679,11 @@ inline void Dequantize(const tflite::DequantizationParams& op_params,
   const int flat_size = MatchingFlatSize(input_shape, output_shape);
 
   int i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::DequantizeInt16(flat_size, input_data, zero_point,
+                       static_cast<float>(scale), output_data);
+  return;
+#elif defined(USE_NEON)
   const float32x4_t scale_dup = vdupq_n_f32(static_cast<float>(scale));
   const float32x4_t zero_times_scale_dup =
       vdupq_n_f32(static_cast<float>(-zero_point * scale));
@@ -6475,7 +6702,7 @@ inline void Dequantize(const tflite::DequantizationParams& op_params,
     vst1q_f32(output_data + i, result_low);
     vst1q_f32(output_data + i + 4, result_high);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
   for (; i < flat_size; ++i) {
     const int32_t val = input_data[i];
     const float result = static_cast<float>(scale * (val - zero_point));
@@ -6512,7 +6739,11 @@ inline void AffineQuantize(const tflite::QuantizationParams& op_params,
   static constexpr int32_t max_val = std::numeric_limits<int8_t>::max();
 
   int i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::AffineQuantizeInt8(flat_size, input_data, static_cast<float>(scale),
+                          zero_point, output_data);
+  return;
+#elif defined(USE_NEON)
   const float32x4_t reverse_scale_dup = vdupq_n_f32(1.0f / scale);
   const int32x4_t zero_point_dup = vdupq_n_s32(zero_point);
   const int32x4_t min_val_dup = vdupq_n_s32(min_val);
@@ -6544,7 +6775,7 @@ inline void AffineQuantize(const tflite::QuantizationParams& op_params,
     const int8x8_t combined_val_narrowed = vmovn_s16(combined_val);
     vst1_s8(output_data + i, combined_val_narrowed);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
 
   for (; i < flat_size; ++i) {
     const float val = input_data[i];
@@ -6569,7 +6800,11 @@ inline void AffineQuantize(const tflite::QuantizationParams& op_params,
   static constexpr int32_t max_val = std::numeric_limits<uint8_t>::max();
 
   int i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::AffineQuantizeUint8(flat_size, input_data, static_cast<float>(scale),
+                           zero_point, output_data);
+  return;
+#elif defined(USE_NEON)
   const float32x4_t reverse_scale_dup = vdupq_n_f32(1.0f / scale);
   const int32x4_t zero_point_dup = vdupq_n_s32(zero_point);
   const int32x4_t min_val_dup = vdupq_n_s32(min_val);
@@ -6602,7 +6837,7 @@ inline void AffineQuantize(const tflite::QuantizationParams& op_params,
     const uint8x8_t combined_val_narrowed = vmovn_u16(combined_val);
     vst1_u8(output_data + i, combined_val_narrowed);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
 
   for (; i < flat_size; ++i) {
     const float val = input_data[i];
@@ -6627,7 +6862,11 @@ inline void AffineQuantize(const tflite::QuantizationParams& op_params,
   static constexpr int32_t max_val = std::numeric_limits<int16_t>::max();
 
   int i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::AffineQuantizeInt16(flat_size, input_data, static_cast<float>(scale),
+                           zero_point, output_data);
+  return;
+#elif defined(USE_NEON)
   const float32x4_t reverse_scale_dup = vdupq_n_f32(1.0f / scale);
   const int32x4_t zero_point_dup = vdupq_n_s32(zero_point);
   const int32x4_t min_val_dup = vdupq_n_s32(min_val);
@@ -6658,7 +6897,7 @@ inline void AffineQuantize(const tflite::QuantizationParams& op_params,
     vst1_s16(output_data + i, narrowed_val_0);
     vst1_s16(output_data + i + 4, narrowed_val_1);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
 
   for (; i < flat_size; ++i) {
     const float val = input_data[i];
@@ -6830,6 +7069,28 @@ inline void Tanh16bitPrecision(const TanhParams& params,
       static_cast<int16_t>(params.input_left_shift);
   const int size = MatchingFlatSize(input_shape, output_shape);
 
+#if defined(__riscv_vector)
+  // There are only 256 possible quantized inputs. For large tensors, build
+  // the exact scalar result for every bit pattern once and use RVV indexed
+  // loads for the data path. The recursive table call is deliberately below
+  // the threshold and therefore executes the scalar implementation.
+  if (size >= 4096) {
+    static constexpr std::array<uint8_t, 256> kInputs = [] {
+      std::array<uint8_t, 256> values{};
+      for (int value = 0; value < 256; ++value) {
+        values[value] = static_cast<uint8_t>(value);
+      }
+      return values;
+    }();
+    std::array<uint8_t, 256> outputs;
+    const RuntimeShape table_shape{256};
+    Tanh16bitPrecision(params, table_shape, kInputs.data(), table_shape,
+                       outputs.data());
+    rvv::LookupTableUint8(size, input_data, outputs.data(), output_data);
+    return;
+  }
+#endif
+
   int c = 0;
   int16_t output_zero_point = 128;
 
@@ -6939,6 +7200,28 @@ inline void Tanh16bitPrecision(const TanhParams& params,
       static_cast<int16_t>(params.input_left_shift);
   const int size = MatchingFlatSize(input_shape, output_shape);
 
+#if defined(__riscv_vector)
+  if (size >= 4096) {
+    static constexpr std::array<uint8_t, 256> kInputs = [] {
+      std::array<uint8_t, 256> values{};
+      for (int value = 0; value < 256; ++value) {
+        values[value] = static_cast<uint8_t>(value);
+      }
+      return values;
+    }();
+    std::array<uint8_t, 256> outputs;
+    const RuntimeShape table_shape{256};
+    Tanh16bitPrecision(
+        params, table_shape, reinterpret_cast<const int8_t*>(kInputs.data()),
+        table_shape, reinterpret_cast<int8_t*>(outputs.data()));
+    rvv::LookupTableUint8(size,
+                          reinterpret_cast<const uint8_t*>(input_data),
+                          outputs.data(),
+                          reinterpret_cast<uint8_t*>(output_data));
+    return;
+  }
+#endif
+
   int c = 0;
 // TODO(b/139252020): Replace GEMMLOWP_NEON with USE_NEON when the bug is fixed.
 // The converted versions of gemmlowp::tanh and gemmlowp::logistic, done by
@@ -7032,6 +7315,24 @@ inline void Logistic16bitPrecision(const LogisticParams& params,
       static_cast<int16_t>(params.input_left_shift);
   const int size = MatchingFlatSize(input_shape, output_shape);
 
+#if defined(__riscv_vector)
+  if (size >= 4096) {
+    static constexpr std::array<uint8_t, 256> kInputs = [] {
+      std::array<uint8_t, 256> values{};
+      for (int value = 0; value < 256; ++value) {
+        values[value] = static_cast<uint8_t>(value);
+      }
+      return values;
+    }();
+    std::array<uint8_t, 256> outputs;
+    const RuntimeShape table_shape{256};
+    Logistic16bitPrecision(params, table_shape, kInputs.data(), table_shape,
+                           outputs.data());
+    rvv::LookupTableUint8(size, input_data, outputs.data(), output_data);
+    return;
+  }
+#endif
+
   int c = 0;
 // TODO(b/139252020): Replace GEMMLOWP_NEON with USE_NEON when the bug is fixed.
 // The converted versions of gemmlowp::tanh and gemmlowp::logistic, done by
@@ -7124,6 +7425,28 @@ inline void Logistic16bitPrecision(const LogisticParams& params,
   const int16_t input_left_shift =
       static_cast<int16_t>(params.input_left_shift);
   const int size = MatchingFlatSize(input_shape, output_shape);
+
+#if defined(__riscv_vector)
+  if (size >= 4096) {
+    static constexpr std::array<uint8_t, 256> kInputs = [] {
+      std::array<uint8_t, 256> values{};
+      for (int value = 0; value < 256; ++value) {
+        values[value] = static_cast<uint8_t>(value);
+      }
+      return values;
+    }();
+    std::array<uint8_t, 256> outputs;
+    const RuntimeShape table_shape{256};
+    Logistic16bitPrecision(
+        params, table_shape, reinterpret_cast<const int8_t*>(kInputs.data()),
+        table_shape, reinterpret_cast<int8_t*>(outputs.data()));
+    rvv::LookupTableUint8(size,
+                          reinterpret_cast<const uint8_t*>(input_data),
+                          outputs.data(),
+                          reinterpret_cast<uint8_t*>(output_data));
+    return;
+  }
+#endif
 
   int c = 0;
   const int16_t output_zero_point = 128;
@@ -7232,7 +7555,10 @@ inline void MaximumElementwise(int size, const ArithmeticParams& params,
                                const int8_t* input2_data, int8_t* output_data) {
   ruy::profiler::ScopeLabel label("MaximumElementwiseInt8/8bit");
   int i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::MaximumInt8(size, input1_data, input2_data, output_data);
+  return;
+#elif defined(USE_NEON)
   for (; i <= size - 16; i += 16) {
     const int8x16_t input1_val_original = vld1q_s8(input1_data + i);
     const int8x16_t input2_val_original = vld1q_s8(input2_data + i);
@@ -7240,7 +7566,7 @@ inline void MaximumElementwise(int size, const ArithmeticParams& params,
         vmaxq_s8(input1_val_original, input2_val_original);
     vst1q_s8(output_data + i, max_data);
   }
-#endif  // USE_NEON
+#endif  // __riscv_vector / USE_NEON
   for (; i < size; ++i) {
     const int8_t input1_val = input1_data[i];
     const int8_t input2_val = input2_data[i];
@@ -7255,7 +7581,10 @@ inline void MaximumScalarBroadcast(int size, const ArithmeticParams& params,
   ruy::profiler::ScopeLabel label("MaximumScalarBroadcastInt8/8bit");
   int i = 0;
 
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::MaximumScalarInt8(size, input1_data, input2_data, output_data);
+  return;
+#elif defined(USE_NEON)
   const int8x16_t input1_val_original = vdupq_n_s8(input1_data);
   for (; i <= size - 16; i += 16) {
     const int8x16_t input2_val_original = vld1q_s8(input2_data + i);
@@ -7263,7 +7592,7 @@ inline void MaximumScalarBroadcast(int size, const ArithmeticParams& params,
         vmaxq_s8(input1_val_original, input2_val_original);
     vst1q_s8(output_data + i, max_data);
   }
-#endif  // USE_NEON
+#endif  // __riscv_vector / USE_NEON
   for (; i < size; ++i) {
     const int8_t input2_val = input2_data[i];
     output_data[i] = std::max(input1_data, input2_val);
@@ -7276,7 +7605,10 @@ inline void MinimumElementwise(int size, const ArithmeticParams& params,
                                const int8_t* input2_data, int8_t* output_data) {
   ruy::profiler::ScopeLabel label("MinimumElementwiseInt8/8bit");
   int i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::MinimumInt8(size, input1_data, input2_data, output_data);
+  return;
+#elif defined(USE_NEON)
   for (; i <= size - 16; i += 16) {
     const int8x16_t input1_val_original = vld1q_s8(input1_data + i);
     const int8x16_t input2_val_original = vld1q_s8(input2_data + i);
@@ -7284,7 +7616,7 @@ inline void MinimumElementwise(int size, const ArithmeticParams& params,
         vminq_s8(input1_val_original, input2_val_original);
     vst1q_s8(output_data + i, min_data);
   }
-#endif  // USE_NEON
+#endif  // __riscv_vector / USE_NEON
   for (; i < size; ++i) {
     const int8_t input1_val = input1_data[i];
     const int8_t input2_val = input2_data[i];
@@ -7299,7 +7631,10 @@ inline void MinimumScalarBroadcast(int size, const ArithmeticParams& params,
   ruy::profiler::ScopeLabel label("MinimumScalarBroadcastInt8/8bit");
   int i = 0;
 
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::MinimumScalarInt8(size, input1_data, input2_data, output_data);
+  return;
+#elif defined(USE_NEON)
   const int8x16_t input1_val_original = vdupq_n_s8(input1_data);
   for (; i <= size - 16; i += 16) {
     const int8x16_t input2_val_original = vld1q_s8(input2_data + i);
@@ -7307,7 +7642,7 @@ inline void MinimumScalarBroadcast(int size, const ArithmeticParams& params,
         vminq_s8(input1_val_original, input2_val_original);
     vst1q_s8(output_data + i, min_data);
   }
-#endif  // USE_NEON
+#endif  // __riscv_vector / USE_NEON
   for (; i < size; ++i) {
     const int8_t input2_val = input2_data[i];
     output_data[i] = std::min(input1_data, input2_val);
@@ -7398,7 +7733,10 @@ inline void PReluScalarBroadcast(int size, const ArithmeticParams& params,
   ruy::profiler::ScopeLabel label("PreluScalarBroadcast/float");
   int i = 0;
 
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::PReluScalarFloat(size, alpha, input_data, output_data);
+  return;
+#elif defined(USE_NEON)
   const float32x4_t zero_dup = vdupq_n_f32(0.0f);
   const float32x4_t alpha_dup = vdupq_n_f32(alpha);
   for (; i <= size - 16; i += 16) {
@@ -7434,7 +7772,7 @@ inline void PReluScalarBroadcast(int size, const ArithmeticParams& params,
     const float32x4_t result = vbslq_f32(mask, input, temp);
     vst1q_f32(output_data + i, result);
   }
-#endif  // USE_NEON
+#endif  // __riscv_vector / USE_NEON
   for (; i < size; ++i) {
     const float input = input_data[i];
     output_data[i] = input >= 0.f ? input : input * alpha;
@@ -7447,7 +7785,10 @@ inline void PReluElementWise(int flat_size, const ArithmeticParams& params,
   ruy::profiler::ScopeLabel label("PreluElementWise/float");
 
   int i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  rvv::PReluFloat(flat_size, alpha_data, input_data, output_data);
+  return;
+#elif defined(USE_NEON)
   const float32x4_t zero_dup = vdupq_n_f32(0.0f);
   for (; i <= flat_size - 16; i += 16) {
     const float32x4_t input1 = vld1q_f32(input_data + i);
@@ -7488,7 +7829,7 @@ inline void PReluElementWise(int flat_size, const ArithmeticParams& params,
     const float32x4_t result = vbslq_f32(mask, input, temp);
     vst1q_f32(output_data + i, result);
   }
-#endif  // USE_NEON
+#endif  // __riscv_vector / USE_NEON
   for (; i < flat_size; ++i) {
     const float input = input_data[i];
     const float alpha = alpha_data[i];
@@ -7549,7 +7890,9 @@ inline int ArgMinVector(const float* input_data, int size) {
   int32_t min_index = 0;
   float min_value = input_data[0];
   int32_t i = 1;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  return static_cast<int>(rvv::ArgMinFloat(size, input_data));
+#elif defined(USE_NEON)
   if (size >= 4) {
     float32x4_t min_value_f32x4 = vld1q_f32(input_data);
     const int32_t index_init[4] = {0, 1, 2, 3};
@@ -7588,7 +7931,7 @@ inline int ArgMinVector(const float* input_data, int size) {
     min_index = vget_lane_s32(min_index_s32x2, 0);
 #endif  // __aarch64__
   }
-#endif  // USE_NEON
+#endif  // __riscv_vector / USE_NEON
   // Leftover loop.
   for (; i < size; ++i) {
     const float curr_value = input_data[i];
@@ -7605,7 +7948,9 @@ inline int ArgMaxVector(const float* input_data, int size) {
   int32_t max_index = 0;
   float max_value = input_data[0];
   int32_t i = 1;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  return static_cast<int>(rvv::ArgMaxFloat(size, input_data));
+#elif defined(USE_NEON)
   if (size >= 4) {
     float32x4_t max_value_f32x4 = vld1q_f32(input_data);
     const int32_t index_init[4] = {0, 1, 2, 3};
@@ -7644,7 +7989,7 @@ inline int ArgMaxVector(const float* input_data, int size) {
     max_index = vget_lane_s32(max_index_s32x2, 0);
 #endif  // __aarch64__
   }
-#endif  // USE_NEON
+#endif  // __riscv_vector / USE_NEON
   // Leftover loop.
   for (; i < size; ++i) {
     const float curr_value = input_data[i];
@@ -7661,7 +8006,9 @@ inline int ArgMaxVector(const int8_t* input_data, int size) {
   int32_t max_index = 0;
   int8_t max_value = input_data[0];
   int32_t i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  return static_cast<int>(rvv::ArgMaxInt8(size, input_data));
+#elif defined(USE_NEON)
   constexpr int VECTOR_SIZE = 16;
   if (size >= VECTOR_SIZE) {
     int8x16_t max_value_s8x16;
@@ -7692,7 +8039,7 @@ inline int ArgMaxVector(const int8_t* input_data, int size) {
     }
   }
 
-#endif  // USE_NEON
+#endif  // __riscv_vector / USE_NEON
   // Leftover loop.
   for (; i < size; ++i) {
     const int8_t curr_value = input_data[i];
@@ -7710,7 +8057,9 @@ inline int ArgMaxVector(const uint8_t* input_data, int size) {
   int32_t max_index = 0;
   uint8_t max_value = input_data[0];
   int32_t i = 0;
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  return static_cast<int>(rvv::ArgMaxUint8(size, input_data));
+#elif defined(USE_NEON)
   constexpr int VECTOR_SIZE = 16;
   if (size >= VECTOR_SIZE) {
     uint8x16_t max_value_u8x16;
@@ -7741,7 +8090,7 @@ inline int ArgMaxVector(const uint8_t* input_data, int size) {
     }
   }
 
-#endif  // USE_NEON
+#endif  // __riscv_vector / USE_NEON
   // Leftover loop.
   for (; i < size; ++i) {
     const uint8_t curr_value = input_data[i];

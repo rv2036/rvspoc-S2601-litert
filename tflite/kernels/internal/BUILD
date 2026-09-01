@@ -213,6 +213,7 @@ cc_library(
         "optimized/integer_ops/transpose_conv.h",
         "optimized/optimized_ops.h",
         "optimized/optimized_ops_utils.h",
+        "optimized/rvv_ops.h",
         "optimized/reduce.h",
         "optimized/resize_bilinear.h",
         "optimized/sparse_ops/fully_connected.h",
@@ -1344,6 +1345,15 @@ cc_test(
     deps = [
         ":common",
         ":reduce_utils",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "rvv_ops_test",
+    srcs = ["optimized/rvv_ops_test.cc"],
+    deps = [
+        ":optimized_base",
         "@com_google_googletest//:gtest_main",
     ],
 )

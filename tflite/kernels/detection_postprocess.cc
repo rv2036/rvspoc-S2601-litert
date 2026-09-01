@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <initializer_list>
+#include <limits>
 #include <numeric>
 #include <vector>
 
@@ -415,6 +416,42 @@ float ComputeIntersectionOverUnion(const TfLiteTensor* decoded_boxes,
   return intersection_area / (area_i + area_j - intersection_area);
 }
 
+inline bool HasIntersectionOverUnionAboveThreshold(
+    const BoxCornerEncoding& box_i, float area_i,
+    const BoxCornerEncoding& box_j, float area_j, float threshold) {
+  if (area_i <= 0.0f || area_j <= 0.0f) return false;
+
+  const float intersection_height =
+      std::min<float>(box_i.ymax, box_j.ymax) -
+      std::max<float>(box_i.ymin, box_j.ymin);
+  if (intersection_height <= 0.0f) return false;
+  const float intersection_width =
+      std::min<float>(box_i.xmax, box_j.xmax) -
+      std::max<float>(box_i.xmin, box_j.xmin);
+  if (intersection_width <= 0.0f) return false;
+
+  const float intersection_area = intersection_height * intersection_width;
+  const float union_area = area_i + area_j - intersection_area;
+  if (!std::isnormal(threshold) || !std::isnormal(intersection_area) ||
+      !std::isnormal(union_area)) {
+    return intersection_area / union_area > threshold;
+  }
+  const float threshold_area = threshold * union_area;
+
+  // Multiplication avoids a divide for the common case. Preserve the original
+  // division comparison at the floating-point rounding boundary so boxes with
+  // an IoU indistinguishable from the threshold retain bit-exact behavior.
+  const float comparison_scale =
+      std::max<float>(std::fabs(intersection_area), std::fabs(threshold_area));
+  const float rounding_guard =
+      8.0f * std::numeric_limits<float>::epsilon() * comparison_scale +
+      8.0f * std::numeric_limits<float>::denorm_min();
+  if (std::fabs(intersection_area - threshold_area) <= rounding_guard) {
+    return intersection_area / union_area > threshold;
+  }
+  return intersection_area > threshold_area;
+}
+
 // NonMaxSuppressionSingleClass() prunes out the box locations with high overlap
 // before selecting the highest scoring boxes (max_detections in number)
 // It assumes all boxes are good in beginning and sorts based on the scores.
@@ -465,6 +502,14 @@ TfLiteStatus NonMaxSuppressionSingleClassHelper(
   int num_active_candidate = num_boxes_kept;
   std::vector<uint8_t> active_box_candidate(num_boxes_kept, 1);
 
+  const auto* boxes =
+      ReInterpretTensor<const BoxCornerEncoding*>(decoded_boxes);
+  std::vector<float> box_areas(num_boxes);
+  for (int i = 0; i < num_boxes; ++i) {
+    box_areas[i] = (boxes[i].ymax - boxes[i].ymin) *
+                   (boxes[i].xmax - boxes[i].xmin);
+  }
+
   for (int i = 0; i < num_boxes_kept; ++i) {
     if (num_active_candidate == 0 || selected->size() >= output_size) break;
     if (active_box_candidate[i] == 1) {
@@ -474,14 +519,16 @@ TfLiteStatus NonMaxSuppressionSingleClassHelper(
     } else {
       continue;
     }
+    const int selected_index = keep_indices[sorted_indices[i]];
+    const auto& selected_box = boxes[selected_index];
+    const float selected_area = box_areas[selected_index];
     for (int j = i + 1; j < num_boxes_kept; ++j) {
       if (active_box_candidate[j] == 1) {
-        TF_LITE_ENSURE_EQ(context, decoded_boxes->type, kTfLiteFloat32);
-        float intersection_over_union = ComputeIntersectionOverUnion(
-            decoded_boxes, keep_indices[sorted_indices[i]],
-            keep_indices[sorted_indices[j]]);
-
-        if (intersection_over_union > intersection_over_union_threshold) {
+        const int candidate_index = keep_indices[sorted_indices[j]];
+        if (HasIntersectionOverUnionAboveThreshold(
+                selected_box, selected_area, boxes[candidate_index],
+                box_areas[candidate_index],
+                intersection_over_union_threshold)) {
           active_box_candidate[j] = 0;
           num_active_candidate--;
         }
@@ -785,11 +832,14 @@ TfLiteStatus NonMaxSuppressionMultiClassFastHelper(TfLiteContext* context,
   std::vector<float> max_scores;
   max_scores.resize(num_boxes);
   std::vector<int> sorted_class_indices;
-  sorted_class_indices.resize(num_boxes * num_classes);
+  const int class_indices_stride =
+      num_categories_per_anchor == 1 ? 1 : num_classes;
+  sorted_class_indices.resize(num_boxes * class_indices_stride);
   for (int row = 0; row < num_boxes; row++) {
     const float* box_scores =
         scores + row * num_classes_with_background + label_offset;
-    int* class_indices = sorted_class_indices.data() + row * num_classes;
+    int* class_indices =
+        sorted_class_indices.data() + row * class_indices_stride;
     DecreasingPartialArgSort(box_scores, num_classes, num_categories_per_anchor,
                              class_indices);
     max_scores[row] = box_scores[class_indices[0]];
@@ -804,7 +854,7 @@ TfLiteStatus NonMaxSuppressionMultiClassFastHelper(TfLiteContext* context,
     const float* box_scores =
         scores + selected_index * num_classes_with_background + label_offset;
     const int* class_indices =
-        sorted_class_indices.data() + selected_index * num_classes;
+        sorted_class_indices.data() + selected_index * class_indices_stride;
 
     for (int col = 0; col < num_categories_per_anchor; ++col) {
       int box_offset = max_categories_per_anchor * output_box_index + col;

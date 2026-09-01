@@ -25,6 +25,7 @@ limitations under the License.
 #include "tflite/kernels/internal/optimized/cpu_check.h"
 #include "tflite/kernels/internal/optimized/neon_check.h"
 #include "tflite/kernels/internal/optimized/optimized_ops.h"
+#include "tflite/kernels/internal/optimized/rvv_ops.h"
 #include "tflite/kernels/internal/reference/integer_ops/add.h"
 #include "tflite/kernels/internal/types.h"
 
@@ -43,7 +44,16 @@ inline void AddElementwiseInt8(int size, const ArithmeticParams& params,
   TFLITE_DCHECK_LT(params.input1_offset, 256);
   TFLITE_DCHECK_LT(params.input2_offset, 256);
 
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  optimized_ops::rvv::AddInt8(
+      size, input1_data, input2_data, params.input1_offset,
+      params.input2_offset, params.left_shift, params.input1_multiplier,
+      params.input1_shift, params.input2_multiplier, params.input2_shift,
+      params.output_multiplier, params.output_shift, params.output_offset,
+      params.quantized_activation_min, params.quantized_activation_max,
+      output_data);
+  return;
+#elif defined(USE_NEON)
   const int8x16_t output_activation_min_vector =
       vdupq_n_s8(params.quantized_activation_min);
   const int8x16_t output_activation_max_vector =
@@ -139,7 +149,7 @@ inline void AddElementwiseInt8(int size, const ArithmeticParams& params,
                  vminq_s8(output_activation_max_vector, s));
     vst1q_s8(output_data + i, clamped);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
 
   for (; i < size; ++i) {
     const int32 input1_val = params.input1_offset + input1_data[i];
@@ -370,7 +380,16 @@ inline void AddScalarBroadcast(int size, const ArithmeticParams& params,
 
   int i = 0;
 
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  optimized_ops::rvv::AddScalarInt8(
+      size, input1_data, input2_data, params.input1_offset,
+      params.input2_offset, params.left_shift, params.input1_multiplier,
+      params.input1_shift, params.input2_multiplier, params.input2_shift,
+      params.output_multiplier, params.output_shift, params.output_offset,
+      params.quantized_activation_min, params.quantized_activation_max,
+      output_data);
+  return;
+#elif defined(USE_NEON)
   const int32x4_t left_shift_dup = vdupq_n_s32(params.left_shift);
   const int8x8_t output_activation_min_vector =
       vdup_n_s8(params.quantized_activation_min);
@@ -425,7 +444,7 @@ inline void AddScalarBroadcast(int size, const ArithmeticParams& params,
                 vmin_s8(output_activation_max_vector, vqmovn_s16(s)));
     vst1_s8(output_data + i, clamped);
   }
-#endif  // NEON
+#endif  // __riscv_vector / USE_NEON
 
   if (i < size) {
     // Process broadcast scalar.

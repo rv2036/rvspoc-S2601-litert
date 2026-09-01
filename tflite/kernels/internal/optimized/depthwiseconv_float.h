@@ -19,6 +19,7 @@ limitations under the License.
 
 #include "ruy/profiler/instrumentation.h"  // from @ruy
 #include "tflite/kernels/internal/optimized/cpu_check.h"
+#include "tflite/kernels/internal/optimized/rvv_ops.h"
 #include "tflite/kernels/internal/types.h"
 
 namespace tflite {
@@ -760,6 +761,26 @@ struct FloatDepthwiseConvKernel<true, 4, 1> {
 };
 #endif
 
+#if defined(__riscv_vector)
+
+// MobileNet depthwise convolutions normally have one output channel per input
+// channel. Vectorizing across channels keeps both source streams contiguous.
+template <>
+struct FloatDepthwiseConvKernel<true, 0, 1> {
+  static void Run(int num_output_pixels, int input_depth, int depth_multiplier,
+                  const float* input_ptr, int input_ptr_increment,
+                  const float* filter_ptr, float* acc_buffer_ptr) {
+    TFLITE_DCHECK_EQ(depth_multiplier, 1);
+    for (int outp = 0; outp < num_output_pixels; ++outp) {
+      rvv::MulAddFloat(input_depth, input_ptr, filter_ptr, acc_buffer_ptr);
+      input_ptr += input_ptr_increment;
+      acc_buffer_ptr += input_depth;
+    }
+  }
+};
+
+#endif  // defined(__riscv_vector)
+
 // Accumulates the effect of one row of the filter, on a segment of one row
 // of the output, accessing the corresponding one row of the input.
 template <bool kAllowStrided, int kFixedInputDepth, int kFixedDepthMultiplier>
@@ -884,10 +905,16 @@ inline void DepthwiseConvInitAccBuffer(int num_output_pixels, int output_depth,
   // TODO(benoitjacob): This might need optimized specializations
   // for small output_depth values, if that ever becomes an important
   // case (like it was for some quantized DepthwiseConv cases).
+#if defined(__riscv_vector)
+  for (int i = 0; i < num_output_pixels; ++i) {
+    rvv::CopyFloat(output_depth, bias_data, acc_buffer + i * output_depth);
+  }
+#else
   for (int i = 0; i < num_output_pixels; i++) {
     memcpy(acc_buffer + i * output_depth, bias_data,
            sizeof(acc_buffer[0]) * output_depth);
   }
+#endif
 }
 
 // DepthwiseConv can run with multi threads on the dim specified by thread_dim.
@@ -959,7 +986,9 @@ inline void DepthwiseConvImpl(
                                    FIXED_DEPTH_MULTIPLIER>;               \
   }
 
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+  TFMINI_USE_DEPTHWISECONV_KERNEL(true, 0, 1)
+#elif defined(USE_NEON)
   // We go over our list of kernels by decreasing order of preference
   // for the cases where multiple kernels could apply.
 
@@ -988,7 +1017,7 @@ inline void DepthwiseConvImpl(
   TFMINI_USE_DEPTHWISECONV_KERNEL(true, 0, 8)
   TFMINI_USE_DEPTHWISECONV_KERNEL(true, 0, 16)
 
-#endif  // USE_NEON
+#endif  // __riscv_vector / USE_NEON
 
 #undef TFMINI_USE_DEPTHWISECONV_KERNEL
 
@@ -1068,7 +1097,12 @@ inline void DepthwiseConvImpl(
         const int num_output_values = output_depth * num_output_pixels;
         int i = 0;
 // TODO(benoitjacob) optimized code goes here
-#ifdef USE_NEON
+#if defined(__riscv_vector)
+        rvv::ClampFloat(num_output_values, acc_buffer, output_activation_min,
+                        output_activation_max, output_ptr);
+        output_ptr += num_output_values;
+        i = num_output_values;
+#elif defined(USE_NEON)
         // Handle 16 values at a time
         for (; i <= num_output_values - 16; i += 16) {
           float32x4_t acc[4];
@@ -1095,7 +1129,7 @@ inline void DepthwiseConvImpl(
           vst1q_f32(output_ptr, acc);
           output_ptr += 4;
         }
-#endif
+#endif  // __riscv_vector / USE_NEON
         // Handle leftover values, one by one. This is very slow.
         for (; i < num_output_values; i++) {
           float acc = acc_buffer[i];
